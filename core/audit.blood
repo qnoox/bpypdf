@@ -70,19 +70,32 @@ pub fn Doc.audit(d: Doc) -> Vec<Finding> fails { Error } {
         }
     }
     if d.encrypted { out.push(Finding { severity: "info", kind: "encrypted", num: 0, detail: d.info().method }) }
-    let ends: u64 = 0
-    let p: u64 = 0
-    while true {
-        let hit = std.bytes.find(d.data, p, d.data.len(), b"%%EOF")
-        if hit >= d.data.len() { break }
-        ends += 1
-        p = hit + 5
-    }
+    let ends = saves(d.data)
     if ends > 1 {
-        out.push(Finding { severity: "info", kind: "revisions", num: 0, detail: "$ends end markers: earlier versions may still be in the file" })
+        out.push(Finding { severity: "info", kind: "revisions", num: 0, detail: "saved $ends times: earlier versions may still be in the file" })
     }
     if !d.warnings.is_empty() { out.push(Finding { severity: "info", kind: "repaired", num: 0, detail: d.warnings[0].clone() }) }
     out
+}
+
+/// How often a file was saved: the `startxref N %%EOF` endings in it. The extra one at the front of
+/// a linearized file has a zero for N.
+priv fn saves(b: [u8]) -> u64 {
+    let n: u64 = 0
+    let p: u64 = 0
+    while true {
+        p = std.bytes.find(b, p, b.len(), b"startxref")
+        if p >= b.len() { return n }
+        p += 9
+        let q = p
+        let at: u64 = 0
+        while q < b.len() && q < p + 40 && (b[q] <= ' ' || b[q] >= '0' && b[q] <= '9') {
+            if b[q] > ' ' { at = at.wrapping_mul(10).wrapping_add((b[q] - '0').to_u64()) }
+            q += 1
+        }
+        if at > 0 && b[q..].starts_with(b"%%EOF") { n += 1 }
+    }
+    n
 }
 
 priv fn Doc.audit_value(d: Doc, o: Obj, num: u32, mut out: Vec<Finding>) {

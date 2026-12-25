@@ -282,6 +282,23 @@ priv fn Doc.load_all(mut d: Doc) fails { Error } {
     d.waiting.clear()
     if d.root().is_none() || !d.has_pages() { d.find_catalog() }
     d.list_pages()?
+    if !d.is_locked() { d.settle_root()? }
+}
+
+/// Makes sure the trailer refers to a catalog, so nothing later has to do without one.
+priv fn Doc.settle_root(mut d: Doc) fails { Error } {
+    let direct: Option<Dict> = .None
+    if d.root() is .Some(r) {
+        if ref_of(d.trailer, "Root").is_some() { return }
+        direct = .Some(r.to_owned())
+    } else {
+        if d.pages.is_empty() { fail .Malformed("there is no document catalog and there are no pages") }
+        d.warn("The document catalog is missing; a new one was made")
+    }
+    let fresh = Dict.new()
+    fresh.set("Type", .Name("Catalog"))
+    let num = d.add(.Dict(move direct ?? move fresh))?
+    d.trailer.set("Root", Obj.Ref { num, gen: 0 })
 }
 
 /// Stores a parsed object, decrypting its strings and marking its data as encrypted.

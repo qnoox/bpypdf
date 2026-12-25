@@ -22,7 +22,7 @@ def read_input(source: StrByteType) -> bytes:
         return bytes(source)
     if isinstance(source, (str, Path)):
         return Path(source).read_bytes()
-    if hasattr(source, "seek"):
+    if hasattr(source, "seek") and (not hasattr(source, "seekable") or source.seekable()):
         source.seek(0)
     data = source.read()
     if not isinstance(data, bytes):
@@ -144,6 +144,7 @@ class PdfDocument:
     # ---- Pages
 
     def _page_numbers(self) -> list[int]:
+        self._doc._require()
         if self._numbers is None:
             self._numbers = self._doc.json("pages")
         return self._numbers

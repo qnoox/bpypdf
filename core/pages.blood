@@ -20,8 +20,10 @@ pub fn Doc.list_pages(mut d: Doc) fails { Error } {
     if found.is_empty() {
         // No usable tree: take every page object in the file.
         for i in 0..d.objs.len() {
-            if d.objs[i] is .Dict(x) && is_named(x, "Type", "Page") && found.len() < MAX_PAGES { found.push(d.nums[i]) }
+            if d.objs[i] is .Dict(x) && is_named(x, "Type", "Page") && !x.has("Kids") && found.len() < MAX_PAGES { found.push(d.nums[i]) }
         }
+        // Saving writes a sound tree.
+        d.moved = true
         if !found.is_empty() { d.warn("The page tree is damaged; pages are listed in file order") }
     }
     d.pages = found
@@ -153,7 +155,11 @@ pub fn Doc.sync_pages(mut d: Doc) fails { Error } {
     node.set("Count", .Int(d.pages.len().to_i64()))
     d.put(tree, .Dict(move node))?
     let list = d.pages.clone()
-    for p in list { let _ = d.set_key(p, "Parent", Obj.Ref { num: tree, gen: 0 }) }
+    for p in list {
+        let _ = d.set_key(p, "Parent", Obj.Ref { num: tree, gen: 0 })
+        let _ = d.set_key(p, "Type", .Name("Page"))
+        let _ = d.drop_key(p, "Kids")
+    }
     d.moved = false
 }
 

@@ -4,6 +4,8 @@ namespace bpypdf
 priv const MULTILINE: i64 = 0x1000
 priv const PASSWORD: i64 = 0x2000
 priv const RADIO: i64 = 0x8000
+/// A combo box that also takes free text.
+priv const EDITABLE: i64 = 1 << 18
 priv const PUSH_BUTTON: i64 = 0x1_0000
 priv const COMB: i64 = 0x100_0000
 
@@ -178,7 +180,11 @@ priv fn Doc.fill_field(mut d: Doc, f: Field, values: Vec<str>, draw: bool) fails
             for v in values {
                 let value = v.clone()
                 let label = v.clone()
-                for o in f.options { if o.value == v || o.label == v { value = o.value.clone(); label = o.label.clone(); break } }
+                let known = v == "" || f.options.is_empty() || (f.flags & EDITABLE) != 0
+                for o in f.options {
+                    if o.value == v || o.label == v { value = o.value.clone(); label = o.label.clone(); known = true; break }
+                }
+                if !known { fail .Argument("'$v' is not an option of '${f.name}'; it has: ${[o.value.clone() for o in f.options]}") }
                 stored.push(text_obj(value))
                 if shown != "" { shown.push("\n") }
                 shown.push(label)

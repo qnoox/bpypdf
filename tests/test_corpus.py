@@ -1,0 +1,171 @@
+"""Compares bpypdf with pypdf on pypdf's own sample files. Get them with tools/get_corpus.py."""
+
+from __future__ import annotations
+
+import io
+import logging
+import re
+import warnings
+from collections import Counter
+from functools import lru_cache
+from pathlib import Path
+
+import pytest
+
+from PIL import ImageOps
+
+import bpypdf
+from conftest import CORPUS
+
+pypdf = pytest.importorskip("pypdf")
+FILES = sorted(str(p.relative_to(CORPUS)) for p in CORPUS.rglob("*.pdf"))
+PASSWORDS = {
+    "crazyones-encrypted-256.pdf": "password", "encrypted-file.pdf": "test", "libreoffice-writer-password.pdf": "openpassword",
+    "encryption/r6-both-passwords.pdf": "foo", "encryption/r6-cleartext-metadata.pdf": "foo", "encryption/rc4-len48.pdf": "pw",
+}  # fmt: skip
+
+#: One process does all tests of a file, so pypdf reads it only once.
+EACH = pytest.mark.parametrize("name", [pytest.param(f, marks=pytest.mark.xdist_group(f)) for f in FILES])
+
+if not FILES:
+    pytest.skip("no sample files; run tools/get_corpus.py", allow_module_level=True)
+
+
+@pytest.fixture(autouse=True)
+def quiet():
+    logging.disable(logging.CRITICAL)
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        yield
+    logging.disable(logging.NOTSET)
+
+
+@lru_cache(maxsize=1)
+def both(name: str):
+    """The file in both libraries, and pypdf's text, which is slow to get."""
+    data = (CORPUS / name).read_bytes()
+    ours, theirs = bpypdf.PdfReader(data), pypdf.PdfReader(io.BytesIO(data))
+    assert ours.is_encrypted == theirs.is_encrypted
+    if ours.is_encrypted:
+        for password in (PASSWORDS.get(name, ""), "asdfzxcv"):
+            if ours.decrypt(password):
+                assert theirs.decrypt(password)
+                break
+        else:
+            pytest.fail("no known password opens this file")
+    return ours, theirs, [p.extract_text() for p in theirs.pages]
+
+
+def titles(outline) -> list:
+    return [titles(i) if isinstance(i, list) else str(i.title) for i in outline]
+
+
+@EACH
+def test_same_structure(name):
+    ours, theirs, _ = both(name)
+    assert len(ours.pages) == len(theirs.pages)
+    for a, b in zip(ours.pages, theirs.pages):
+        assert a.rotation == b.rotation
+        for box in ("mediabox", "cropbox"):
+            assert [float(v) for v in getattr(a, box)] == pytest.approx([float(v) for v in getattr(b, box)], abs=0.01)
+    assert {k: str(v) for k, v in (ours.metadata or {}).items()} == {k: str(v) for k, v in (theirs.metadata or {}).items()}
+    assert ours.page_labels == theirs.page_labels
+    assert titles(ours.outline) == titles(theirs.outline)
+    assert set(ours.named_destinations) == set(theirs.named_destinations)
+    for key, dest in ours.named_destinations.items():
+        if dest.page is not None:
+            assert dest.page_number == theirs.get_destination_page_number(theirs.named_destinations[key])
+    # pypdf leaves out files attached to an annotation.
+    assert set(theirs.attachments) <= set(ours.attachments)
+
+
+@EACH
+def test_same_form_fields(name):
+    ours, theirs, _ = both(name)
+    a, b = ours.get_fields(), theirs.get_fields()
+    assert (a is None) == (b is None)
+    if a is not None:
+        # pypdf also lists the groups that fields are in; those have no type.
+        assert {k: (f.field_type, str(f.value or "")) for k, f in a.items()} == {
+            k: (f.field_type, str(f.value or "")) for k, f in b.items() if f.field_type
+        }
+
+
+def characters(text: str) -> Counter:
+    return Counter(c for c in text if not c.isspace() and c.isprintable())
+
+
+#: Files where bpypdf differs on purpose, with the share of characters that is still the same.
+BETTER = {
+    "multilang.pdf": 0.97,  # Flags come out as emoji.
+}
+
+
+@EACH
+def test_same_text(name):
+    """The same characters on every page, up to spacing and order, which are a matter of taste."""
+    ours, _, expect = both(name)
+    for i, (got, want) in enumerate(zip(ours.extract_text(), expect)):
+        a, b = characters(got), characters(want)
+        shared, total = (a & b).total(), max(a.total(), b.total())
+        assert total == 0 or shared / total >= BETTER.get(name, 0.985), f"page {i}: {(a - b)} only here, {(b - a)} missing"
+
+
+def test_word_agreement_over_all_files():
+    """Words come out whole: over the corpus, nearly all of pypdf's words are found."""
+    same = total = 0
+    for name in FILES:
+        ours, _, expect = both(name)
+        for got, want in zip(ours.extract_text(), expect):
+            a, b = (Counter(re.findall(r"\w+", t)) for t in (got, want))
+            same += (a & b).total()
+            total += b.total()
+    assert total > 20_000 and same / total > 0.97
+
+
+@EACH
+def test_same_images(name):
+    ours, theirs, _ = both(name)
+    for a, b in zip(ours.pages, theirs.pages):
+        assert len(a.images) == len(b.images)
+        for x, y in zip(a.images, b.images):
+            assert (x.image.width, x.image.height) == (x.width, x.height)
+            try:
+                theirs_image = y.image
+            except pypdf.errors.DependencyError:
+                continue  # pypdf needs an extra program for JBIG2.
+            if theirs_image is None or x.image.size != theirs_image.size:
+                continue
+            p, q = x.image.convert("RGB").resize((24, 24)), theirs_image.convert("RGB").resize((24, 24))
+            if name == "issue-301.pdf":
+                q = ImageOps.invert(q)  # The palette is white, black: pypdf has it the wrong way round.
+            off = sum(abs(i - j) for i, j in zip(p.tobytes(), q.tobytes())) / (24 * 24 * 3)
+            assert off < 6, f"{x} looks different"
+
+
+@EACH
+def test_saving_keeps_everything(name):
+    ours, _, expect = both(name)
+    text = ours.extract_text()
+    clone, joined = bpypdf.PdfWriter(clone_from=ours), bpypdf.PdfWriter()
+    joined.append(ours)
+    for w, compact in ((clone, False), (clone, True), (joined, True)):
+        data = w.to_bytes(compact=compact)
+        again = bpypdf.PdfReader(data, strict=True)
+        assert again.extract_text() == text and titles(again.outline) == titles(ours.outline)
+    # Another reader finds the same text in our output as in the original.
+    other = pypdf.PdfReader(io.BytesIO(data), strict=True)
+    assert [p.extract_text() for p in other.pages] == expect
+
+
+@EACH
+def test_sanitizing_leaves_text_and_no_findings(name):
+    ours, _, _ = both(name)
+    w = bpypdf.PdfWriter(clone_from=ours)
+    w.sanitize(links=True, metadata=True)
+    again = bpypdf.PdfReader(w.to_bytes(), strict=True)
+    assert again.audit() == [] and again.extract_text() == ours.extract_text()
+
+
+def test_the_corpus_is_complete():
+    assert len(FILES) == 76 and Path(CORPUS, "crazyones.pdf").exists()

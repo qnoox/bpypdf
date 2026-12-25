@@ -134,7 +134,9 @@ pub fn ref_of(dict: Dict, key: str) -> Option<u32> {
     if dict.get(key) is .Some(v) && v is .Ref { num, .. } { .Some(num) } else { .None }
 }
 
-pub fn Doc.need_open(d: Doc) fails { Error } { if d.encrypted && d.access is .None { fail .Locked } }
+pub fn Doc.is_locked(d: Doc) -> bool { d.encrypted && d.access is .None }
+
+pub fn Doc.need_open(d: Doc) fails { Error } { if d.is_locked() { fail .Locked } }
 
 pub fn Doc.warn(mut d: Doc, msg: str) { if d.warnings.len() < MAX_WARNINGS { d.warnings.push(msg.clone()) } }
 

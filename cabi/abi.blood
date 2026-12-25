@@ -145,7 +145,7 @@ pub fn c_dedupe(h: u64) -> i64 { with(h) { mut s => try { bytes_of("${s.doc.dedu
 /// JSON for the value at a path; see [`bpypdf.Doc.value_json`]. Bit 0 of `flags` follows a final reference.
 @export("bpdf_get")
 pub fn c_get(h: u64, num: u32, path: [u8], flags: u32) -> i64 {
-    with(h) { mut s => try { bytes_of(s.doc.value_json(num, text(path), (flags & 1) != 0)?) } }
+    with(h) { mut s => try { s.doc.need_open()?; bytes_of(s.doc.value_json(num, text(path), (flags & 1) != 0)?) } }
 }
 
 @export("bpdf_set")

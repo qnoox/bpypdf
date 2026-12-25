@@ -21,21 +21,26 @@ _PLAIN = frozenset(b for b in range(33, 127) if b not in b"#()<>[]{}/%")
 
 def _escape(name: str) -> str:
     """The engine's spelling of a name: without the slash, unusual bytes as `#XX`."""
-    raw = name[1:] if name.startswith("/") else name
-    return "".join(chr(b) if b in _PLAIN else f"#{b:02X}" for b in raw.encode("utf-8", "surrogateescape"))
+    if isinstance(name, NameObject) and name._raw is not None:
+        return name._raw
+    text = name.removeprefix("/")
+    return "".join(chr(b) if b in _PLAIN else f"#{b:02X}" for b in text.encode("utf-8", "surrogatepass"))
 
 
-def _unescape(name: str) -> str:
-    if "#" not in name:
-        return "/" + name
-    head, *rest = name.split("#")
-    raw = head.encode()
+def _unescape(raw: str) -> NameObject:
+    if "#" not in raw:
+        return NameObject("/" + raw)
+    head, *rest = raw.split("#")
+    data = head.encode()
     for part in rest:
-        raw += bytes([int(part[:2], 16)]) + part[2:].encode()
+        data += bytes([int(part[:2], 16)]) + part[2:].encode()
     try:
-        return "/" + raw.decode("utf-8")
+        return NameObject("/" + data.decode("utf-8"))
     except UnicodeDecodeError:
-        return "/" + raw.decode("latin-1")
+        # Old files use local encodings here. The spelling is kept, so the name still finds its value.
+        name = NameObject("/" + data.decode("latin-1"))
+        name._raw = raw
+        return name
 
 
 class PdfObject:
@@ -94,7 +99,13 @@ class FloatObject(float, PdfObject):
 class NameObject(str, PdfObject):
     """A PDF name, written with its slash: `NameObject("/Type")`."""
 
-    __slots__ = ()
+    __slots__ = ("_raw",)
+    _raw: str | None
+
+    def __new__(cls, value: str = "/") -> NameObject:
+        self = super().__new__(cls, value)
+        self._raw = None
+        return self
 
 
 class TextStringObject(str, PdfObject):
@@ -163,7 +174,7 @@ def _wrap(doc: Document, v: Any) -> Any:
     if isinstance(v, float):
         return FloatObject(v)
     if "n" in v:
-        return NameObject(_unescape(v["n"]))
+        return _unescape(v["n"])
     if "s" in v:
         s = TextStringObject(v["t"])
         s._raw = bytes.fromhex(v["s"])

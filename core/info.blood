@@ -35,6 +35,12 @@ pub fn text_of(b: [u8]) -> str {
     if b.len() >= 2 && b[0] == 0xfe && b[1] == 0xff { push_utf16(mut out, b[2..], true); return out }
     if b.len() >= 2 && b[0] == 0xff && b[1] == 0xfe { push_utf16(mut out, b[2..], false); return out }
     if b.len() >= 3 && b[0] == 0xef && b[1] == 0xbb && b[2] == 0xbf { return std.text.from_utf8_lossy(b[3..]) }
+    // Not allowed before PDF 2.0, but common: UTF-8 without a mark. Real PDFDocEncoding text is
+    // practically never valid UTF-8 once it leaves ASCII.
+    if std.bytes.find_non_ascii(b, 0, b.len()) < b.len() {
+        let t = try { std.text.from_utf8_slice(b)? } catch { _ => "" }
+        if t != "" { return t }
+    }
     for x in b {
         if x < 128 && !(x >= 0x18 && x < 0x20) { out.push_byte(x) }
         else if x < 0x20 { out.push_scalar(DOC_LOW[x.to_u64() - 0x18]) }
@@ -168,8 +174,15 @@ pub fn Doc.named_dests(d: Doc) -> Vec<NamedDest> {
     let index = d.page_index()
     let none: Map<Vec<u8>, Obj> = Map.new()
     let out: Vec<NamedDest> = []
+    // Names of the old kind are PDF names, and pypdf lists them with their slash.
+    let old: Set<Vec<u8>> = Set.new()
+    if d.root() is .Some(root) && d.get_dict(root, "Dests") is .Some(x) { for e in x.items { old.insert(unescape_name(e.key)) } }
     for e in d.destinations() {
-        if d.explicit_dest(none, e.1) is .Some(x) { out.push(NamedDest { name: text_of(e.0), target: d.target(index, x) }) }
+        // A name whose target is gone is still listed.
+        let target = if d.explicit_dest(none, e.1) is .Some(x) { d.target(index, x) } else { Target.none() }
+        let name = text_of(e.0)
+        if old.contains(e.0) { name = "/$name" }
+        out.push(NamedDest { name, target })
     }
     out
 }
@@ -397,12 +410,12 @@ priv fn Doc.read_file_spec(d: Doc, spec: Obj, key: str, mut out: Vec<Attachment>
     let .Some(x) = as_dict(d.resolve(spec)) else { return }
     let .Some(ef) = d.get_dict(x, "EF") else { return }
     let num = ref_of(ef, "UF") ?? ref_of(ef, "F") ?? return
-    let .Some(s) = as_dict(d.at(num)) else { return }
+    let .Stream(file) = d.at(num) else { return }
     let name = d.get_text(x, "UF")
     if name == "" { name = d.get_text(x, "F") }
     if name == "" { name = key.clone() }
     let size: i64 = -1
-    if d.get_dict(s, "Params") is .Some(p) { size = d.get_int(p, "Size") ?? -1 }
+    if d.get_dict(file.dict, "Params") is .Some(p) { size = d.get_int(p, "Size") ?? -1 }
     for a in out { if a.num == num { return } }
     out.push(Attachment { name, num, size, description: d.get_text(x, "Desc") })
 }

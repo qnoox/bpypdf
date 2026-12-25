@@ -155,12 +155,14 @@ pub fn Doc.append(mut d: Doc, src: Doc, list: [u64], at: u64, title: Option<str>
 
 pub fn fit_dest(page: u32) -> Obj { .Array([Obj.Ref { num: page, gen: 0 }, .Name("Fit")]) }
 
-/// Copies bookmarks that lead to a copied page, and the ones above them.
+/// Copies bookmarks that lead to a copied page, and the ones above them. When every page is copied,
+/// the ones without a page, such as web links and headings, come too.
 priv fn Doc.import_marks(mut d: Doc, src: Doc, list: [u64], made: [u32], top: u32) fails { Error } {
     let marks = src.marks()
     let to: Map<u32, u32> = Map.new()
     for k in 0..list.len() { to.insert(src.pages[list[k]], made[k]) }
-    let keep: Vec<bool> = Vec.filled(marks.len(), false)
+    let whole = to.len() == src.pages.len()
+    let keep: Vec<bool> = Vec.filled(marks.len(), whole)
     // Backwards: a parent is kept when a child was.
     let needed: Vec<bool> = Vec.filled(MAX_DEPTH + 2, false)
     for j in 0..marks.len() {
