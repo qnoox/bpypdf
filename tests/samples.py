@@ -28,7 +28,9 @@ def pdf(objects: dict[int, bytes | str], trailer: str = "/Root 1 0 R") -> bytes:
 FONT = "<</Type/Font/Subtype/Type1/BaseFont/Helvetica/Encoding/WinAnsiEncoding>>"
 
 
-def pages(*contents: str | bytes, catalog: str = "", page: str = "", more: dict[int, bytes | str] | None = None, trailer: str = "") -> bytes:
+def pages(
+    *contents: str | bytes, catalog: str = "", page: str = "", more: dict[int, bytes | str] | None = None, trailer: str = ""
+) -> bytes:
     """A document with one page per content stream. Free object numbers start at 50."""
     kids = " ".join(f"{10 + 2 * i} 0 R" for i in range(len(contents)))
     objects: dict[int, bytes | str] = {
@@ -57,8 +59,7 @@ FORM = {
     "more": {
         50: "<</Fields[51 0 R 52 0 R 53 0 R 56 0 R]/DR<</Font<</Helv 3 0 R>>>>/DA(/Helv 12 Tf 0 g)>>",
         51: "<</Type/Annot/Subtype/Widget/FT/Tx/T(name)/TU(Your name)/V(old)/Rect[72 600 272 620]>>",
-        52: "<</Type/Annot/Subtype/Widget/FT/Btn/T(agree)/V/Off/AS/Off/Rect[72 560 84 572]"
-        "/AP<</N<</Yes 57 0 R/Off 58 0 R>>>>>>",
+        52: "<</Type/Annot/Subtype/Widget/FT/Btn/T(agree)/V/Off/AS/Off/Rect[72 560 84 572]/AP<</N<</Yes 57 0 R/Off 58 0 R>>>>>>",
         53: "<</T(address)/FT/Tx/Kids[54 0 R 55 0 R]>>",
         54: "<</Type/Annot/Subtype/Widget/Parent 53 0 R/T(city)/Rect[72 520 272 540]/MaxLen 20>>",
         55: "<</Type/Annot/Subtype/Widget/Parent 53 0 R/T(zip)/Rect[72 480 272 500]/Ff 16777216/MaxLen 5>>",

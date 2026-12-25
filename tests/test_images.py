@@ -3,6 +3,7 @@ from __future__ import annotations
 import io
 
 import pytest
+
 from bpypdf import PdfReader
 from samples import deflate, obj, pages
 

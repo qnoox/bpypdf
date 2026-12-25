@@ -3,6 +3,7 @@ from __future__ import annotations
 import math
 
 import pytest
+
 from bpypdf import PageObject, PageRange, PaperSize, PdfReader, PdfWriter, Transformation, parse_pages
 from samples import line, obj, pages
 

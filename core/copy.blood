@@ -193,6 +193,9 @@ priv fn Doc.import_marks(mut d: Doc, src: Doc, list: [u64], made: [u32], top: u3
 
 /// Lists the fields of newly copied pages in the document's form, under names that do not clash.
 priv fn Doc.adopt_fields(mut d: Doc, src: Doc, pages: [u32]) fails { Error } {
+    // Viewers ignore fields of a file without a form. Giving them one would change how pages look.
+    let has_form = src.root() is .Some(r) && src.get_dict(r, "AcroForm").is_some()
+    if !has_form { return }
     let tops: Vec<u32> = []
     let seen: Set<u32> = Set.new()
     for p in pages {

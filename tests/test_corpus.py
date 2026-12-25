@@ -10,10 +10,11 @@ from collections import Counter
 from functools import lru_cache
 from pathlib import Path
 
-import bpypdf
 import pytest
-from conftest import CORPUS
 from PIL import ImageOps
+
+import bpypdf
+from conftest import CORPUS
 
 pypdf = pytest.importorskip("pypdf")
 FILES = sorted(str(p.relative_to(CORPUS)) for p in CORPUS.rglob("*.pdf"))

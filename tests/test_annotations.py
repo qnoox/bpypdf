@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import pytest
+
 from bpypdf import PdfReader
 from bpypdf.annotations import Ellipse, FreeText, Highlight, Line, Link, Polygon, PolyLine, Popup, Rectangle, Text
 from bpypdf.generic import Fit

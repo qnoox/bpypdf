@@ -21,7 +21,7 @@ dynamic = ["version"]
 
 [project.optional-dependencies]
 image = ["pillow"]
-dev = ["pytest>=8", "pytest-xdist", "pypdf==7.4.2", "cryptography", "pillow", "ruff", "mypy"]
+dev = ["pytest>=8", "pytest-xdist", "pypdf==7.4.2", "cryptography", "pillow", "pypdfium2", "ruff", "mypy"]
 
 [project.scripts]
 bpypdf = "bpypdf.__main__:main"
@@ -39,7 +39,7 @@ packages = ["python/bpypdf"]
 path = "tools/hatch_build.py"
 
 [tool.hatch.build.targets.sdist]
-include = ["core", "cabi", "python", "tools", "tests", "bench", "workspace.blood", "package.lock", "LICENSE", "THIRD_PARTY.md", "licenses", "README.md"]
+include = ["core", "cabi", "python", "tools", "tests", "bench", "docs", "workspace.blood", "package.lock", "LICENSE", "THIRD_PARTY.md", "licenses", "README.md"]
 exclude = ["tests/corpus", "*.so", "*.dylib", "*.dll"]
 
 [tool.pytest.ini_options]
@@ -49,6 +49,8 @@ pythonpath = ["python", "tests"]
 [tool.ruff]
 line-length = 140
 target-version = "py310"
+extend-exclude = ["tests/corpus"]
+src = ["python", "tests", "tools"]
 
 [tool.ruff.lint]
 select = ["E", "F", "W", "I", "UP", "B", "C4", "SIM", "RUF", "PL", "PT"]

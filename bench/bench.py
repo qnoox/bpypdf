@@ -1,9 +1,10 @@
 """Times bpypdf against pypdf on the same files and checks that both do the same work.
 
     python tools/get_corpus.py
-    python bench/bench.py [--markdown]
+    python bench/bench.py [--write]
 
 Each number is the fastest of several runs. Files are read into memory first, so disks do not count.
+`--write` puts the results in the README and draws the chart in docs/.
 """
 
 from __future__ import annotations
@@ -28,15 +29,53 @@ logging.disable(logging.CRITICAL)
 warnings.simplefilter("ignore")
 
 
-def best(run: Callable[[], object], seconds: float = 1.0) -> tuple[float, object]:
-    """The fastest run in `seconds`, at least three and at most fifty."""
-    fastest, end, n, result = float("inf"), time.perf_counter() + seconds, 0, None
-    while n < 3 or (n < 50 and time.perf_counter() < end):
+def best(run: Callable[[], object], seconds: float = 0.4) -> tuple[float, object]:
+    """The fastest run in `seconds`, and what it returned."""
+    fastest, end, result = float("inf"), time.perf_counter() + seconds, None
+    while True:
         start = time.perf_counter()
         result = run()
-        fastest = min(fastest, time.perf_counter() - start)
-        n += 1
-    return fastest, result
+        now = time.perf_counter()
+        fastest = min(fastest, now - start)
+        if now >= end:
+            return fastest, result
+
+
+def table(rows: list[tuple[str, float, float]]) -> str:
+    lines = [f"| {name} | {a * 1000:,.1f} ms | {b * 1000:,.1f} ms | **{a / b:.0f}x** |" for name, a, b in rows]
+    return "\n".join(["| Task | pypdf | bpypdf | Faster by |", "|---|--:|--:|--:|", *lines])
+
+
+def chart(rows: list[tuple[str, float, float]], ink: str, soft: str, bar: str) -> str:
+    """Horizontal bars of how many times faster each task is."""
+    rows = sorted(rows, key=lambda r: r[2] / r[1])
+    left, right, step, top = 300, 740, 34, 56
+    scale = (right - left) / max(a / b for _, a, b in rows)
+    bottom = top + step * len(rows)
+    one = left + scale
+    out = [
+        f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 800 {bottom + 34}" role="img" '
+        f'font-family="system-ui, -apple-system, Segoe UI, sans-serif" font-size="14" fill="{ink}">',
+        "<title>How many times faster bpypdf is than pypdf</title>",
+        '<text x="20" y="26" font-size="17" font-weight="600">How many times faster than pypdf</text>',
+    ]
+    for i, (name, a, b) in enumerate(rows):
+        y, end = top + step * i, left + scale * a / b
+        out.append(f'<text x="{left - 12}" y="{y + 15}" text-anchor="end">{name.replace("`", "")}</text>')
+        out.append(f'<path d="M{left} {y}H{end - 4:.1f}a4 4 0 0 1 4 4v12a4 4 0 0 1 -4 4H{left}z" fill="{bar}"/>')
+        out.append(f'<text x="{end + 8:.1f}" y="{y + 15}" font-weight="600">{a / b:.0f}x</text>')
+    out.append(f'<path d="M{one:.1f} {top - 6}V{bottom - 6}" stroke="{soft}" stroke-width="1.5" stroke-dasharray="6 4"/>')
+    out.append(f'<text x="{one:.1f}" y="{bottom + 12}" text-anchor="middle" fill="{soft}">pypdf, 1x</text>')
+    return "\n".join([*out, "</svg>\n"])
+
+
+def publish(rows: list[tuple[str, float, float]]) -> None:
+    (ROOT / "docs" / "speed-light.svg").write_text(chart(rows, "#191919", "#666666", "#257de0"))
+    (ROOT / "docs" / "speed-dark.svg").write_text(chart(rows, "#efefef", "#9c9c9c", "#338ced"))
+    readme = ROOT / "README.md"
+    before, rest = readme.read_text().split("<!-- bench -->\n")
+    after = rest.split("<!-- /bench -->", 1)[1]
+    readme.write_text(f"{before}<!-- bench -->\n{table(rows)}\n<!-- /bench -->{after}")
 
 
 def written(writer: pypdf.PdfWriter) -> int:
@@ -109,19 +148,24 @@ def main() -> None:
         ),
         (f"Text of {len(plain)} files", lambda: sum(map(old_text, plain)), lambda: sum(map(new_text, plain))),
         ("Text of a 19-page manual", lambda: old_text(manual), lambda: new_text(manual)),
-        ("The same with `reader.extract_text()`", lambda: old_text(manual), lambda: new_text_parallel(manual)),
+        ("Text of the manual, in parallel", lambda: old_text(manual), lambda: new_text_parallel(manual)),
         ("Merge 10 documents and save", old_merge, new_merge),
-        ("Stamp every page of the manual and save", old_stamp, new_stamp),
-        ("Encrypt with AES-256, save and open", old_encrypt, new_encrypt),
+        ("Stamp 19 pages and save", old_stamp, new_stamp),
+        ("Encrypt with AES-256 and reopen", old_encrypt, new_encrypt),
     ]
-    if "--markdown" in sys.argv:
-        print("| Task | pypdf | bpypdf | Faster by |\n|---|--:|--:|--:|")
-    for name, old, new in cases:
-        (a, x), (b, y) = best(old), best(new)
-        if x != y:
-            raise SystemExit(f"{name}: the results differ, {x} and {y}")
-        cells = name, f"{a * 1000:,.1f} ms", f"{b * 1000:,.1f} ms", f"{a / b:.0f}x"
-        print("| " + " | ".join(cells) + " |" if "--markdown" in sys.argv else f"{cells[0]:45}{cells[1]:>12}{cells[2]:>12}{cells[3]:>7}")
+    # Three rounds, so that a moment in which the machine is busy does not spoil a result.
+    times = {name: (float("inf"), float("inf")) for name, _, _ in cases}
+    for _ in range(3):
+        for name, old, new in cases:
+            (a, x), (b, y) = best(old), best(new)
+            if x != y:
+                raise SystemExit(f"{name}: the results differ, {x} and {y}")
+            times[name] = min(a, times[name][0]), min(b, times[name][1])
+    rows = [(name, a, b) for name, (a, b) in times.items()]
+    for name, a, b in rows:
+        print(f"{name:45}{a * 1000:>10,.1f} ms{b * 1000:>10,.1f} ms{a / b:>6.0f}x")
+    if "--write" in sys.argv:
+        publish(rows)
 
 
 if __name__ == "__main__":

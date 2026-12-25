@@ -31,7 +31,7 @@ from bpypdf import PdfReader, PdfWriter   # was: from pypdf import ...
 
 Rendering pages to pixels · signing or verifying signatures · OCR · PDF/A validation ·
 incremental (append-only) saving · certificate-based encryption · decoding JBIG2, CCITT and
-JPEG 2000 pixels (the raw image data is still returned) · a byte-for-byte copy of pypdf's text whitespace ·
+JPEG 2000 pixels (the image is still returned, in a file other programs open) · a byte-for-byte copy of pypdf's text whitespace ·
 pypdf's private modules.
 
 ## 3. Users and jobs
@@ -72,7 +72,7 @@ P0 blocks the release. P1 ships if it is solid. Anything not done is listed in t
 ```
  Python            bpypdf/*.py      API shape, file I/O, os.urandom       (no parsing)
    │ ctypes        releases the GIL
- C ABI             cabi/            handles, status codes, buffers        (exports only)
+ C ABI             cabi/            handles, status codes, buffers        (caps: [.Scheduler])
    │
  Engine            core/            lexer → objects → xref → crypto → filters
                                     → fonts → text → pages → writer       (caps: [])
@@ -84,7 +84,7 @@ P0 blocks the release. P1 ships if it is solid. Anything not done is listed in t
    the GIL is released during each call. A call costs about 0.6 µs, so the ABI is coarse: one call per page of
    text, not one per glyph.
 2. **Two Blood packages.** `core` declares `caps: []` and no `ffi`. The Blood compiler then refuses any
-   file, network, process, clock or random access in the parser. `cabi` only exports.
+   file, network, process, clock or random access in the parser. `cabi` forwards to it, and may start threads for R17. Nothing else.
 3. **Own object model instead of depending on `pkg/pdf`.** Blood's own PDF package rejects encrypted files, has
    no xref repair, no `/ToUnicode` and only some filters.
 4. **Load objects when the file is opened, decode streams when they are used.** After opening, reads
@@ -116,12 +116,16 @@ separate, resource-limited process.
 
 | Layer | What | Where |
 |---|---|---|
-| Unit (Blood) | Lexer, parser, filters, crypto vectors, fonts, writer | `core/*_tests.blood` |
+| Unit (Blood) | Lexer, filters, documents; published test vectors for the cryptography | `core/*_tests.blood` |
 | Property (Blood) | encode → decode round trips on generated input | `core/*_tests.blood` |
-| API (Python) | Every public feature, on PDFs built inside the test | `tests/` |
-| Differential | The same operation in bpypdf and pypdf on pypdf's own sample files | `tests/test_compat.py` |
-| Interop | pypdf must be able to read everything bpypdf writes, and the other way round | `tests/test_interop.py` |
-| Security | Bombs, cycles, nesting, truncation, handle misuse, seeded mutation fuzzing | `tests/test_security.py` |
+| API (Python) | Every public feature, on PDFs built inside the test | `tests/test_*.py` |
+| Differential | The same operation in bpypdf and pypdf on pypdf's own sample files | `tests/test_corpus.py` |
+| Interop | pypdf must be able to read everything bpypdf writes, and the other way round | `tests/test_corpus.py`, `tests/test_security.py` |
+| Visual | Pages must look the same in PDFium before and after they are saved | `tests/test_render.py` |
+| Security | Encryption, `audit()`, `sanitize()` | `tests/test_security.py` |
+| Robustness | Bombs, cycles, nesting, truncation, misused handles, threads, leaks, a short seeded fuzz | `tests/test_robust.py` |
+| Fuzzing | Damaged files for as long as you like, on every core | `tools/fuzz.py` |
+| Documentation | Every Python example in the README runs | `tests/test_readme.py` |
 
 **Release gate:** all suites pass; no unexpected crash or trap over the fuzz corpus; benchmark
 numbers in the README come from the committed script.

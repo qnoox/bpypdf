@@ -6,8 +6,9 @@ import os
 import subprocess
 import sys
 
-import bpypdf
 import pytest
+
+import bpypdf
 from bpypdf import PdfReader, PdfWriter
 from bpypdf.__main__ import main
 from samples import hostile, line, pages

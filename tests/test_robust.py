@@ -10,6 +10,7 @@ import time
 import zlib
 
 import pytest
+
 from bpypdf import PdfReader, PdfWriter, errors
 from samples import FORM, deflate, form, hostile, line, obj, pages, pdf
 
@@ -99,7 +100,13 @@ def test_cycles_everywhere():
     }))  # fmt: skip
     survives(pages("", catalog="/Names<</Dests 50 0 R/EmbeddedFiles 50 0 R>>/PageLabels 50 0 R", more={50: "<</Kids[50 0 R 50 0 R]>>"}))
     survives(pages("", catalog="/AcroForm<</Fields[50 0 R]>>", more={50: "<</T(a)/Kids[50 0 R]/Parent 50 0 R>>"}))
-    survives(pages("/X Do", page="/Resources<</XObject<</X 50 0 R>>>>", more={50: obj(b"/X Do", Subtype="/Form", Resources="<</XObject<</X 50 0 R>>>>")}))
+    survives(
+        pages(
+            "/X Do",
+            page="/Resources<</XObject<</X 50 0 R>>>>",
+            more={50: obj(b"/X Do", Subtype="/Form", Resources="<</XObject<</X 50 0 R>>>>")},
+        )
+    )
     survives(pages("", more={11: "11 0 R", 3: "3 0 R"}))
     survives(pages("", more={50: "51 0 R", 51: "50 0 R"}, catalog="/Metadata 50 0 R"))
 
@@ -119,7 +126,9 @@ def test_deep_nesting(three, deep):
 def test_a_deep_page_tree():
     n = 3000
     tree: dict = {i: f"<</Type/Pages/Count 1/Parent {i - 1} 0 R/Kids[{i + 1} 0 R]>>" for i in range(3, n)}
-    survives(pdf({1: "<</Type/Catalog/Pages 2 0 R>>", 2: "<</Type/Pages/Count 1/Kids[3 0 R]>>", **tree, n: f"<</Type/Page/Parent {n - 1} 0 R>>"}))
+    survives(
+        pdf({1: "<</Type/Catalog/Pages 2 0 R>>", 2: "<</Type/Pages/Count 1/Kids[3 0 R]>>", **tree, n: f"<</Type/Page/Parent {n - 1} 0 R>>"})
+    )
 
 
 def test_lies_about_sizes(three):
@@ -159,7 +168,14 @@ def seeds() -> list[bytes]:
     w.set_page_label(0, 0, "/r")
     locked = PdfWriter(clone_from=form())
     locked.encrypt("", "o")
-    return [form(), hostile(), w.to_bytes(), w.to_bytes(compact=True), locked.to_bytes(), pages("", more={11: deflate(line("z").encode() * 50)})]
+    return [
+        form(),
+        hostile(),
+        w.to_bytes(),
+        w.to_bytes(compact=True),
+        locked.to_bytes(),
+        pages("", more={11: deflate(line("z").encode() * 50)}),
+    ]
 
 
 TOKENS = [b"0", b"-1", b"4294967296", b"1 0 R", b"<<", b">>", b"[", b"]", b"(", b")", b"null", b"/Kids", b"/Length", b"/Filter",
@@ -211,7 +227,14 @@ def test_everything_fails_cleanly_after_close(three):
     r = PdfReader(three)
     page, root = r.pages[0], r.root_object
     r.close()
-    for act in (lambda: len(r.pages), page.extract_text, lambda: root["/Pages"], lambda: PdfWriter().append(r), lambda: PdfWriter(clone_from=r), r.audit):
+    for act in (
+        lambda: len(r.pages),
+        page.extract_text,
+        lambda: root["/Pages"],
+        lambda: PdfWriter().append(r),
+        lambda: PdfWriter(clone_from=r),
+        r.audit,
+    ):
         with pytest.raises(errors.ClosedError):
             act()
 
