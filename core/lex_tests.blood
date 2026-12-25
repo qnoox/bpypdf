@@ -1,9 +1,8 @@
 namespace bpypdf
 
 priv fn parsed(s: str) -> str { 
-    let out = std.bytes.Bytes.new()
     match (try parse_value(s)) {
-        .Ok(v) => { write_value(mut out, v); std.text.from_utf8_lossy(out.view_of()) }
+        .Ok(v) => std.text.from_utf8_lossy(syntax(v))
         .Err(e) => "error: ${e.message()}"
     }
 }

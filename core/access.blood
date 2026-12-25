@@ -1,0 +1,205 @@
+/// Reading and changing any value by path, for callers outside the engine.
+///
+/// A place is an object number and a path inside that object, such as `Resources/Font/F1` or
+/// `Annots/0`. Names in canonical form never hold a slash, so paths need no escaping. Following a
+/// reference starts a new place at the object it leads to.
+namespace bpypdf
+
+
+
+priv fn step(o: Obj, key: str) -> Option<view Obj> from { o } {
+    if as_dict(o) is .Some(d) { return dict_step(d, key) }
+    match o {
+        .Array(xs) => {
+            let i = std.num.parse_u64(key) ?? return .None
+            if i < xs.len() { .Some(xs[i]) } else { .None }
+        }
+        _ => .None
+    }
+}
+
+priv fn dict_step(d: Dict, key: str) -> Option<view Obj> from { d } { d.get(key) }
+
+priv fn push_step(mut path: str, key: str) {
+    if path != "" { path.push("/") }
+    path.push(key)
+}
+
+/// JSON for the value at a place, or "" when there is nothing. With `follow`, a reference at the
+/// end is followed too.
+///
+/// Scalars are plain JSON. Others are `{"n":name}`, `{"s":hex,"t":text}`, `{"r":[num,gen]}`, and
+/// for containers `{"at":[num,path],"d":[[key,value]..]}`, `"a":[value..]` or, for a stream, `"x"`.
+/// Containers inside a container are given by kind only: `{"d":0}`.
+pub fn Doc.value_json(d: Doc, num: u32, path: str, follow: bool) -> str fails { Error } {
+    if num > 0 { d.need_open()? }
+    let trailer: Obj = if num == 0 { .Dict(d.trailer.clone()) } else { .Null }
+    let base = num
+    let here = ""
+    let cur: view Obj = if num == 0 { trailer } else { d.at(num) }
+    if path != "" {
+        for key in path.split("/") {
+            for _ in 0..32 {
+                let .Ref { num, .. } = cur else { break }
+                base = num
+                here = ""
+                cur = d.at(num)
+            }
+            cur = step(cur, key) ?? return ""
+            push_step(mut here, key)
+        }
+    }
+    if follow {
+        for _ in 0..32 {
+            let .Ref { num, .. } = cur else { break }
+            base = num
+            here = ""
+            cur = d.at(num)
+        }
+    }
+    let out = std.bytes.Bytes.new()
+    match cur {
+        .Array(xs) => {
+            push_place(mut out, base, here)
+            out.push_str("\"a\":[")
+            for i in 0..xs.len() { if i > 0 { out.push_byte(',') }; push_json(mut out, xs[i]) }
+            out.push_str("]}")
+        }
+        .Dict(x) => { push_place(mut out, base, here); push_entries(mut out, "d", x) }
+        .Stream(s) => { push_place(mut out, base, here); push_entries(mut out, "x", s.dict) }
+        _ => push_json(mut out, cur)
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn push_place(mut out: std.bytes.Bytes, num: u32, path: str) {
+    out.push_str("{\"at\":[$num,\"$path\"],")
+}
+
+priv fn push_entries(mut out: std.bytes.Bytes, kind: str, x: Dict) {
+    out.push_str("\"$kind\":[")
+    let first = true
+    for e in x.items {
+        if !first { out.push_byte(',') }
+        first = false
+        out.push_str("[")
+        out.push_str(std.json.encode(e.key))
+        out.push_byte(',')
+        push_json(mut out, e.val)
+        out.push_byte(']')
+    }
+    out.push_str("]}")
+}
+
+priv fn push_json(mut out: std.bytes.Bytes, o: Obj) {
+    match o {
+        .Null => out.push_str("null")
+        .Bool(b) => out.push_str(if b { "true" } else { "false" })
+        .Int(i) => out.push_i64(i)
+        .Real(r) => {
+            let from = out.len()
+            write_real(mut out, r)
+            // Keeps whole reals apart from integers.
+            if std.bytes.find(out.view_of(), from, out.len(), b".") == out.len() { out.push_str(".0") }
+        }
+        .Name(n) => { out.push_str("{\"n\":"); out.push_str(std.json.encode(n)); out.push_byte('}') }
+        .Str(s) => {
+            out.push_str("{\"s\":\"")
+            for b in s { out.push_byte(HEX_LOW[(b >> 4).to_u64()]); out.push_byte(HEX_LOW[(b & 15).to_u64()]) }
+            out.push_str("\",\"t\":")
+            out.push_str(std.json.encode(text_of(s)))
+            out.push_byte('}')
+        }
+        .Ref { num, gen } => out.push_str("{\"r\":[$num,$gen]}")
+        .Array(_) => out.push_str("{\"a\":0}")
+        .Dict(_) => out.push_str("{\"d\":0}")
+        .Stream(_) => out.push_str("{\"x\":0}")
+    }
+}
+
+/// Sets the value at a place, or removes it when `val` is `.None`. The path must stay inside the
+/// object: it may not pass through a reference.
+pub fn Doc.set_value(mut d: Doc, num: u32, path: str, move val: Option<Obj>) fails { Error } {
+    if num == 0 {
+        let t = Obj.Dict(std.mem.replace(mut d.trailer, Dict.new()))
+        let done = put_in(mut t, path, move val)
+        if move t is .Dict(x) { d.trailer = move x }
+        if !done { fail .Argument("nothing at that path") }
+        d.edits += 1
+        return
+    }
+    d.need_open()?
+    let i = d.slot(num) ?? fail .Argument("no object $num")
+    if path == "" {
+        d.put(num, move val ?? Obj.Null)?
+        return
+    }
+    let o = std.mem.replace(mut d.objs[i], .Null)
+    let page = o is .Dict(x) && is_named(x, "Type", "Page")
+    let done = put_in(mut o, path, move val)
+    d.objs[i] = move o
+    if !done { fail .Argument("nothing at that path") }
+    if !page { d.edits += 1 }
+}
+
+priv fn put_in(mut o: Obj, path: str, move val: Option<Obj>) -> bool {
+    let b: [u8] = path
+    let cut = std.bytes.find(b, 0, b.len(), b"/")
+    let key = std.text.from_utf8_lossy(b[..cut])
+    let rest = if cut < b.len() { std.text.from_utf8_lossy(b[(cut + 1)..]) } else { "" }
+    let whole = std.mem.replace(mut o, .Null)
+    let done = false
+    match move whole {
+        .Dict(x) => {
+            let y = move x
+            done = put_in_dict(mut y, key, rest, move val)
+            o = .Dict(move y)
+        }
+        .Stream(s) => {
+            let y = move s
+            done = put_in_dict(mut y.dict, key, rest, move val)
+            o = .Stream(move y)
+        }
+        .Array(xs) => {
+            let ys = move xs
+            let i = std.num.parse_u64(key) ?? ys.len() + 1
+            if rest != "" { if i < ys.len() { done = put_in(mut ys[i], rest, move val) } }
+            else if move val is .Some(v) {
+                if i < ys.len() { ys[i] = move v; done = true } else if i == ys.len() { ys.push(move v); done = true }
+            } else {
+                done = ys.try_remove(i).is_some()
+            }
+            o = .Array(move ys)
+        }
+        other => o = move other
+    }
+    done
+}
+
+priv fn put_in_dict(mut d: Dict, key: str, rest: str, move val: Option<Obj>) -> bool {
+    if rest != "" {
+        let i = d.find(key) ?? return false
+        return put_in(mut d.items[i].val, rest, move val)
+    }
+    if move val is .Some(v) { d.set(key, move v); return true }
+    d.remove(key)
+}
+
+/// The data of the stream object `num`, decoded or as stored. An image stays in its own format.
+pub fn Doc.stream_data(d: Doc, num: u32, decoded: bool) -> Vec<u8> fails { Error } {
+    d.need_open()?
+    let .Stream(s) = d.at(num) else { fail .Argument("object $num is not a stream") }
+    if decoded { d.decode(s, MAX_STREAM)?.bytes } else { d.raw(s) }
+}
+
+/// Replaces the data of stream object `num`, compressed when that helps.
+pub fn Doc.set_stream_data(mut d: Doc, num: u32, data: [u8]) fails { Error } {
+    d.need_open()?
+    let i = d.slot(num) ?? fail .Argument("no object $num")
+    let dict = if as_dict(d.objs[i]) is .Some(x) { x.to_owned() } else { fail .Argument("object $num is not a dictionary") }
+    for key in ["Filter", "DecodeParms", "F", "DP"] { let _ = dict.remove(key) }
+    let small = if data.len() > 128 { deflate(data, 6) } else { data.to_vec() }
+    if small.len() < data.len() { dict.set("Filter", .Name("FlateDecode")) } else { small = data.to_vec() }
+    d.objs[i] = .Stream(Stream { dict, data: .Owned(small) })
+    d.edits += 1
+}

@@ -22,6 +22,21 @@ pub struct Doc {
     pub access: Access
     /// Object numbers of the pages, in order.
     pub pages: Vec<u32>
+    /// `pages` changed, so the tree in the objects is out of date.
+    pub moved: bool
+    /// Tells documents apart when objects are copied between them. The caller picks it.
+    pub id: u64
+    /// Goes up with every change, so copies made earlier are not reused.
+    pub edits: u64
+    /// What to encrypt with when saving.
+    pub lock: Option<Lock>
+    pub rnd: Entropy
+    /// Documents that objects were copied from.
+    priv imports: Vec<Import>
+    /// Content streams after which the graphics state is back to its start.
+    priv closed: Set<u32>
+    /// Bookmarks added as closed.
+    priv folded: Set<u32>
     priv nil: Obj
     /// Locations still to load, while the document waits for its password.
     priv waiting: Vec<Located>
@@ -43,7 +58,8 @@ pub struct Decoded { pub bytes: Vec<u8>, pub codec: str }
 pub fn Doc.empty() -> Doc {
     Doc {
         data: [], objs: [], nums: [], gens: [], index: [0], trailer: Dict.new(), version: "1.7", warnings: [],
-        encrypted: false, handler: .None, key: [], access: .None, pages: [], nil: .Null, waiting: [],
+        encrypted: false, handler: .None, key: [], access: .None, pages: [], moved: false, id: 0,
+        edits: 0, lock: .None, rnd: Entropy.none(), imports: [], closed: Set.new(), folded: Set.new(), nil: .Null, waiting: [],
         rebuilt: false, work: 0, budget: 0,
     }
 }
@@ -137,12 +153,14 @@ pub fn Doc.add(mut d: Doc, move o: Obj) -> u32 fails { Error } {
 
 /// Replaces object `num`, which must exist.
 pub fn Doc.put(mut d: Doc, num: u32, move o: Obj) fails { Error } {
+    d.edits += 1
     let .Some(i) = d.slot(num) else { fail .Argument("no object $num") }
     d.objs[i] = move o
 }
 
 /// Runs `f` on the dictionary of object `num`; false when it has none.
 pub fn Doc.edit(mut d: Doc, num: u32, f: (mut Dict) -> ()) -> bool {
+    d.edits += 1
     let .Some(i) = d.slot(num) else { return false }
     match move std.mem.replace(mut d.objs[i], .Null) {
         .Dict(x) => { let y = move x; f(mut y); d.objs[i] = .Dict(move y); true }
@@ -154,8 +172,15 @@ pub fn Doc.edit(mut d: Doc, num: u32, f: (mut Dict) -> ()) -> bool {
 pub fn Doc.set_key(mut d: Doc, num: u32, key: str, move val: Obj) -> bool {
     let .Some(i) = d.slot(num) else { return false }
     match move std.mem.replace(mut d.objs[i], .Null) {
-        .Dict(x) => { let y = move x; y.set(key, move val); d.objs[i] = .Dict(move y); true }
-        .Stream(s) => { let y = move s; y.dict.set(key, move val); d.objs[i] = .Stream(move y); true }
+        .Dict(x) => {
+            let y = move x
+            // Pages are copied anew each time they are added somewhere, so a change needs no notice.
+            if !is_named(y, "Type", "Page") { d.edits += 1 }
+            y.set(key, move val)
+            d.objs[i] = .Dict(move y)
+            true
+        }
+        .Stream(s) => { let y = move s; d.edits += 1; y.dict.set(key, move val); d.objs[i] = .Stream(move y); true }
         other => { d.objs[i] = move other; false }
     }
 }
@@ -240,4 +265,30 @@ priv fn Doc.run_filters(d: Doc, dict: Dict, input: [u8], limit: u64) -> Decoded 
         cur = if i == 0 { decode_filter(name, parms, input, limit)? } else { decode_filter(name, parms, cur, limit)? }
     }
     Decoded { bytes: cur, codec: "" }
+}
+
+// ---- Summary ---------------------------------------------------------------------------------
+
+@derive(std.Json)
+pub struct Info {
+    pub version: str, pub pages: u64, pub objects: u64, pub encrypted: bool
+    /// 0 locked, 1 opened with the user password, 2 with the owner password.
+    pub access: u64
+    /// Such as `AES-256`, or empty.
+    pub method: str
+    pub permissions: i64
+    pub warnings: Vec<str>
+}
+
+pub fn Doc.info(d: Doc) -> Info {
+    let method = ""
+    let permissions: i64 = -1
+    if d.handler is .Some(h) {
+        permissions = h.p
+        method = if h.v >= 5 { "AES-256" } else if h.streams is .AesCbc { "AES-128" } else if h.streams is .Rc4 { "RC4-${h.length * 8}" } else { "none" }
+    }
+    Info {
+        version: d.version.clone(), pages: d.pages.len(), objects: d.objs.len(), encrypted: d.encrypted,
+        access: match d.access { .None => 0, .User => 1, .Owner => 2 }, method, permissions, warnings: d.warnings.clone(),
+    }
 }

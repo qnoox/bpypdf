@@ -1,6 +1,38 @@
 /// Writes PDF values as PDF syntax.
 namespace bpypdf
 
+/// A writer that can renumber references and encrypt strings on the way out.
+pub struct Emit {
+    pub out: std.bytes.Bytes
+    /// The new number of each object. Zero writes null. When empty, numbers stay as they are.
+    pub map: Vec<u32>
+    pub lock: Option<Lock>
+    /// Random bytes, needed only with `lock`.
+    pub rnd: Entropy
+    /// The object being written, for its encryption key. Zero writes plain strings.
+    pub num: u32
+}
+
+/// What it takes to encrypt.
+pub struct Lock { pub handler: Handler, pub key: Vec<u8> }
+
+pub fn Emit.new() -> Emit { Emit { out: std.bytes.Bytes.new(), map: [], lock: .None, rnd: Entropy.none(), num: 0 } }
+
+/// A value as PDF syntax, with its references unchanged.
+pub fn syntax(o: Obj) -> Vec<u8> {
+    let e = Emit.new()
+    e.value(o)
+    let Emit { out, .. } = move e
+    out.into_vec()
+}
+
+/// Encrypts `data` as part of the object being written, or copies it when there is no lock.
+pub fn Emit.seal(mut e: Emit, data: [u8]) -> Vec<u8> {
+    let .Some(l) = e.lock else { return data.to_vec() }
+    let iv = e.rnd.next()
+    l.handler.encrypt(l.key, iv[..16], e.num, 0, data)
+}
+
 priv const HEX_LOW: [u8; 16] = b"0123456789abcdef"
 
 /// Writes a number without an exponent, which PDF does not allow, to at most 6 decimals.
@@ -48,43 +80,56 @@ pub fn write_string(mut out: std.bytes.Bytes, s: [u8]) {
     out.push_byte(')')
 }
 
-pub fn write_dict(mut out: std.bytes.Bytes, d: Dict) {
-    out.push_str("<<")
-    for e in d.items {
-        out.push_byte('/')
-        out.push_str(e.key)
-        out.push_byte(' ')
-        write_value(mut out, e.val)
+/// Writes a dictionary, leaving out the entry `skip`.
+pub fn Emit.dict(mut e: Emit, d: Dict, skip: str) {
+    e.out.push_str("<<")
+    for x in d.items {
+        if x.key == skip { continue }
+        e.out.push_byte('/')
+        e.out.push_str(x.key)
+        e.out.push_byte(' ')
+        e.value(x.val)
     }
-    out.push_str(">>")
+    e.out.push_str(">>")
 }
 
 /// Writes one value. A stream writes as its dictionary; its data is the caller's job.
-pub fn write_value(mut out: std.bytes.Bytes, o: Obj) {
+pub fn Emit.value(mut e: Emit, o: Obj) {
     match o {
-        .Null => out.push_str("null")
-        .Bool(b) => out.push_str(if b { "true" } else { "false" })
-        .Int(i) => out.push_i64(i)
-        .Real(r) => write_real(mut out, r)
-        .Name(n) => { out.push_byte('/'); out.push_str(n) }
-        .Str(s) => write_string(mut out, s)
+        .Null => e.out.push_str("null")
+        .Bool(b) => e.out.push_str(if b { "true" } else { "false" })
+        .Int(i) => e.out.push_i64(i)
+        .Real(r) => write_real(mut e.out, r)
+        .Name(n) => { e.out.push_byte('/'); e.out.push_str(n) }
+        .Str(s) => {
+            if e.num > 0 && e.lock.is_some() { let x = e.seal(s); write_string(mut e.out, x) }
+            else { write_string(mut e.out, s) }
+        }
         .Array(xs) => {
-            out.push_byte('[')
+            e.out.push_byte('[')
             let first = true
             for x in xs {
-                if !first { out.push_byte(' ') }
+                if !first { e.out.push_byte(' ') }
                 first = false
-                write_value(mut out, x)
+                e.value(x)
             }
-            out.push_byte(']')
+            e.out.push_byte(']')
         }
-        .Dict(d) => write_dict(mut out, d)
-        .Stream(s) => write_dict(mut out, s.dict)
+        .Dict(d) => e.dict(d, "")
+        .Stream(s) => e.dict(s.dict, "")
         .Ref { num, gen } => {
-            out.push_u64(num.to_u64())
-            out.push_byte(' ')
-            out.push_u64(gen.to_u64())
-            out.push_str(" R")
+            if e.map.is_empty() {
+                e.out.push_u64(num.to_u64())
+                e.out.push_byte(' ')
+                e.out.push_u64(gen.to_u64())
+                e.out.push_str(" R")
+                return
+            }
+            let n = num.to_u64()
+            let new: u32 = if n < e.map.len() { e.map[n] } else { 0 }
+            if new == 0 { e.out.push_str("null"); return }
+            e.out.push_u64(new.to_u64())
+            e.out.push_str(" 0 R")
         }
     }
 }

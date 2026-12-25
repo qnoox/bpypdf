@@ -1,0 +1,459 @@
+/// Document-level information: text strings, destinations, outline, page labels, attachments.
+namespace bpypdf
+
+/// PDFDocEncoding where it differs from Latin-1: 0x18..0x1F, then 0x80..0xA0.
+priv const DOC_LOW: [u32; 8] = [0x2d8, 0x2c7, 0x2c6, 0x2d9, 0x2dd, 0x2db, 0x2da, 0x2dc]
+priv const DOC_HIGH: [u32; 33] = [
+    0x2022, 0x2020, 0x2021, 0x2026, 0x2014, 0x2013, 0x192, 0x2044, 0x2039, 0x203a, 0x2212, 0x2030, 0x201e, 0x201c,
+    0x201d, 0x2018, 0x2019, 0x201a, 0x2122, 0xfb01, 0xfb02, 0x141, 0x152, 0x160, 0x178, 0x17d, 0x131, 0x142, 0x153,
+    0x161, 0x17e, 0xfffd, 0x20ac,
+]
+
+/// Appends UTF-16 code units, big or little endian. A lone surrogate becomes U+FFFD.
+pub fn push_utf16(mut out: str, b: [u8], big: bool) {
+    let i: u64 = 0
+    let high: u32 = 0
+    while i + 1 < b.len() {
+        let u = if big { b[i].to_u32() << 8 | b[i + 1].to_u32() } else { b[i + 1].to_u32() << 8 | b[i].to_u32() }
+        i += 2
+        if high != 0 {
+            let h = high
+            high = 0
+            if u >= 0xdc00 && u < 0xe000 { out.push_scalar(0x10000 + ((h - 0xd800) << 10) + (u - 0xdc00)); continue }
+            out.push_scalar(0xfffd)
+        }
+        if u >= 0xd800 && u < 0xdc00 { high = u }
+        else if u >= 0xdc00 && u < 0xe000 { out.push_scalar(0xfffd) }
+        else { out.push_scalar(u) }
+    }
+    if high != 0 { out.push_scalar(0xfffd) }
+}
+
+/// Decodes a PDF text string: UTF-16 or UTF-8 with a byte order mark, else PDFDocEncoding.
+pub fn text_of(b: [u8]) -> str {
+    let out = ""
+    if b.len() >= 2 && b[0] == 0xfe && b[1] == 0xff { push_utf16(mut out, b[2..], true); return out }
+    if b.len() >= 2 && b[0] == 0xff && b[1] == 0xfe { push_utf16(mut out, b[2..], false); return out }
+    if b.len() >= 3 && b[0] == 0xef && b[1] == 0xbb && b[2] == 0xbf { return std.text.from_utf8_lossy(b[3..]) }
+    for x in b {
+        if x < 128 && !(x >= 0x18 && x < 0x20) { out.push_byte(x) }
+        else if x < 0x20 { out.push_scalar(DOC_LOW[x.to_u64() - 0x18]) }
+        else if x <= 0xa0 { out.push_scalar(DOC_HIGH[x.to_u64() - 0x80]) }
+        else { out.push_scalar(x.to_u32()) }
+    }
+    out
+}
+
+/// Encodes text as a PDF text string: plain ASCII when possible, else UTF-16.
+pub fn text_bytes(s: str) -> Vec<u8> {
+    let b: [u8] = s
+    let plain = true
+    for x in b { if x > 126 || x < 32 && x != '\n' && x != '\r' && x != '\t' { plain = false; break } }
+    if plain { return b.to_vec() }
+    let out: Vec<u8> = [0xfe, 0xff]
+    for c in s.chars() {
+        let u: u32 = c
+        if u >= 0x10000 {
+            out.push_u16_be((0xd800 + ((u - 0x10000) >> 10)).to_u16())
+            out.push_u16_be((0xdc00 + ((u - 0x10000) & 0x3ff)).to_u16())
+        } else {
+            out.push_u16_be(u.to_u16())
+        }
+    }
+    out
+}
+
+pub fn text_obj(s: str) -> Obj { .Str(text_bytes(s)) }
+
+/// The text of a string or name value under `key`, or "".
+pub fn Doc.get_text(d: Doc, dict: Dict, key: str) -> str {
+    match d.get(dict, key) {
+        .Str(s) => text_of(s)
+        .Name(n) => text_of(unescape_name(n))
+        _ => ""
+    }
+}
+
+// ---- Name and number trees -------------------------------------------------------------------
+
+/// Every key and value of a name tree, in order. Broken or looping nodes are skipped.
+pub fn Doc.name_tree(d: Doc, root: Obj) -> Vec<(Vec<u8>, Obj)> {
+    let out: Vec<(Vec<u8>, Obj)> = []
+    let seen: Set<u32> = Set.new()
+    d.walk_names(root, 0, mut seen, mut out)
+    out
+}
+
+priv fn Doc.walk_names(d: Doc, node: Obj, depth: u64, mut seen: Set<u32>, mut out: Vec<(Vec<u8>, Obj)>) {
+    if depth > 32 { return }
+    if node is .Ref { num, .. } && !seen.insert(num) { return }
+    let .Some(x) = as_dict(d.resolve(node)) else { return }
+    if d.get(x, "Names") is .Array(xs) {
+        for i in 0..(xs.len() / 2) {
+            if d.resolve(xs[i * 2]) is .Str(k) { out.push((k.clone(), xs[i * 2 + 1].clone())) }
+        }
+    }
+    if d.get(x, "Kids") is .Array(ks) { for k in ks { d.walk_names(k, depth + 1, mut seen, mut out) } }
+}
+
+// ---- Destinations ----------------------------------------------------------------------------
+
+/// Named destinations from `/Names /Dests` and the older `/Dests`.
+pub fn Doc.destinations(d: Doc) -> Vec<(Vec<u8>, Obj)> {
+    let .Some(root) = d.root() else { return [] }
+    let out: Vec<(Vec<u8>, Obj)> = []
+    if d.get_dict(root, "Names") is .Some(names) && names.get("Dests") is .Some(t) { out = d.name_tree(t) }
+    if d.get_dict(root, "Dests") is .Some(old) {
+        for e in old.items { out.push((unescape_name(e.key), e.val.clone())) }
+    }
+    out
+}
+
+/// Where a link goes: a page object number (zero when unknown) and the `[/XYZ x y z]` part.
+@derive(std.Json)
+pub struct Target { pub page: i64, pub fit: str, pub args: Vec<Option<f64>> }
+
+pub fn Target.none() -> Target { Target { page: -1, fit: "", args: [] } }
+
+/// The explicit destination array behind a destination value, following names.
+pub fn Doc.explicit_dest(d: Doc, names: Map<Vec<u8>, Obj>, o: Obj) -> Option<Obj> {
+    let v = d.resolve(o)
+    let key: Vec<u8> = []
+    match v {
+        .Array(_) => return .Some(v.to_owned())
+        .Dict(x) => if d.get(x, "D") is .Array(xs) { return .Some(.Array(xs.clone())) } else { return .None }
+        .Str(s) => key = s.clone()
+        .Name(n) => key = unescape_name(n)
+        _ => return .None
+    }
+    if names.get_view(key) is .Some(hit) {
+        match d.resolve(hit) {
+            .Array(xs) => return .Some(.Array(xs.clone()))
+            .Dict(x) => if d.get(x, "D") is .Array(xs) { return .Some(.Array(xs.clone())) }
+            _ => {}
+        }
+    }
+    .None
+}
+
+/// Page number (from zero) of each page object number.
+pub fn Doc.page_index(d: Doc) -> Map<u32, u64> {
+    let m: Map<u32, u64> = Map.with_capacity(d.pages.len())
+    for i in 0..d.pages.len() { m.insert(d.pages[i], i) }
+    m
+}
+
+pub fn Doc.dest_names(d: Doc) -> Map<Vec<u8>, Obj> {
+    let m: Map<Vec<u8>, Obj> = Map.new()
+    for e in move d.destinations() { let (k, v) = move e; m.insert(move k, move v) }
+    m
+}
+
+pub fn Doc.target(d: Doc, index: Map<u32, u64>, dest: Obj) -> Target {
+    let .Array(xs) = d.resolve(dest) else { return Target.none() }
+    if xs.is_empty() { return Target.none() }
+    let page: i64 = -1
+    if xs[0] is .Ref { num, .. } && index.lookup(num) is .Some(i) { page = i.to_i64() }
+    else if xs[0] is .Int(i) && i >= 0 && i < d.pages.len().to_i64() { page = i }
+    let fit = if xs.len() > 1 && d.resolve(xs[1]) is .Name(n) { n.clone() } else { "Fit" }
+    let args: Vec<Option<f64>> = []
+    for i in 2..std.num.max(xs.len(), 2) { if args.len() < 4 { args.push(as_num(d.resolve(xs[i]))) } }
+    Target { page, fit, args }
+}
+
+@derive(std.Json)
+pub struct NamedDest { pub name: str, pub target: Target }
+
+pub fn Doc.named_dests(d: Doc) -> Vec<NamedDest> {
+    let index = d.page_index()
+    let none: Map<Vec<u8>, Obj> = Map.new()
+    let out: Vec<NamedDest> = []
+    for e in d.destinations() {
+        if d.explicit_dest(none, e.1) is .Some(x) { out.push(NamedDest { name: text_of(e.0), target: d.target(index, x) }) }
+    }
+    out
+}
+
+// ---- Outline ---------------------------------------------------------------------------------
+
+/// One bookmark. `level` counts from zero; children follow their parent.
+pub struct Mark {
+    pub num: u32
+    pub level: u64
+    pub title: Vec<u8>
+    /// An explicit destination array, or null.
+    pub dest: Obj
+    pub uri: str
+    pub color: [f64; 3]
+    pub flags: i64
+    pub open: bool
+}
+
+@derive(std.Json)
+pub struct OutlineItem {
+    pub num: u32, pub level: u64, pub title: str, pub target: Target, pub uri: str
+    pub color: Vec<f64>, pub bold: bool, pub italic: bool, pub open: bool
+}
+
+pub fn Doc.marks(d: Doc) -> Vec<Mark> {
+    let out: Vec<Mark> = []
+    let .Some(root) = d.root() else { return out }
+    let .Some(top) = d.get_dict(root, "Outlines") else { return out }
+    let .Some(first) = ref_of(top, "First") else { return out }
+    let names = d.dest_names()
+    let seen: Set<u32> = Set.new()
+    // A work list instead of recursion: outlines can be a very long chain.
+    let todo: Vec<(u32, u64)> = [(first, 0)]
+    while todo.try_pop() is .Some(next) {
+        let (num, level) = next
+        if !seen.insert(num) { continue }
+        let .Some(x) = as_dict(d.at(num)) else { continue }
+        out.push(d.read_mark(names, num, level, x))
+        if ref_of(x, "Next") is .Some(n) { todo.push((n, level)) }
+        if ref_of(x, "First") is .Some(n) && level < MAX_DEPTH { todo.push((n, level + 1)) }
+    }
+    out
+}
+
+priv fn Doc.read_mark(d: Doc, names: Map<Vec<u8>, Obj>, num: u32, level: u64, x: Dict) -> Mark {
+    let dest: Obj = .Null
+    let uri = ""
+    if x.get("Dest") is .Some(v) { dest = d.explicit_dest(names, v) ?? .Null }
+    else if d.get_dict(x, "A") is .Some(a) {
+        match d.get_name(a, "S") {
+            "GoTo" => if a.get("D") is .Some(v) { dest = d.explicit_dest(names, v) ?? .Null }
+            "URI" => uri = d.get_text(a, "URI")
+            _ => {}
+        }
+    }
+    let color: [f64; 3] = [0.0; 3]
+    if d.get(x, "C") is .Array(cs) && cs.len() == 3 { for i in 0..3u64 { color[i] = as_num(d.resolve(cs[i])) ?? 0.0 } }
+    Mark {
+        num, level, title: if d.get(x, "Title") is .Str(s) { s.clone() } else { [] }, dest, uri, color,
+        flags: d.get_int(x, "F") ?? 0, open: (d.get_int(x, "Count") ?? 0) >= 0,
+    }
+}
+
+pub fn Doc.outline(d: Doc) -> Vec<OutlineItem> {
+    let index = d.page_index()
+    let out: Vec<OutlineItem> = []
+    for m in d.marks() {
+        out.push(OutlineItem {
+            num: m.num, level: m.level, title: text_of(m.title), target: d.target(index, m.dest), uri: m.uri.clone(),
+            color: [m.color[0], m.color[1], m.color[2]], bold: (m.flags & 2) != 0, italic: (m.flags & 1) != 0, open: m.open,
+        })
+    }
+    out
+}
+
+/// The catalog's object number.
+pub fn Doc.root_num(d: Doc) -> u32 fails { Error } { ref_of(d.trailer, "Root") ?? fail .Malformed("no document catalog") }
+
+/// Object number of the dictionary under `key` of object `num`, made or moved out as needed.
+pub fn Doc.child(mut d: Doc, num: u32, key: str, move fresh: Dict) -> u32 fails { Error } {
+    let found: Option<Dict> = .None
+    if as_dict(d.at(num)) is .Some(x) {
+        if ref_of(x, key) is .Some(n) && as_dict(d.at(n)).is_some() { return n }
+        if d.get_dict(x, key) is .Some(y) { found = .Some(y.to_owned()) }
+    } else {
+        fail .Argument("no dictionary object $num")
+    }
+    let made = d.add(.Dict(found ?? move fresh))?
+    let _ = d.set_key(num, key, Obj.Ref { num: made, gen: 0 })
+    made
+}
+
+/// Adds a bookmark as the last child of `parent`, or at the top level when that is zero.
+pub fn Doc.add_mark(mut d: Doc, parent: u32, title: [u8], move dest: Obj, uri: str, color: [f64; 3], flags: i64, open: bool) -> u32 fails { Error } {
+    let up = parent
+    if up == 0 {
+        let fresh = Dict.new()
+        fresh.set("Type", .Name("Outlines"))
+        up = d.child(d.root_num()?, "Outlines", move fresh)?
+    } else if as_dict(d.at(up)).is_none() {
+        fail .Argument("no outline item $parent")
+    }
+    let x = Dict.new()
+    x.set("Title", .Str(title.to_vec()))
+    x.set("Parent", Obj.Ref { num: up, gen: 0 })
+    if !(dest is .Null) { x.set("Dest", move dest) }
+    if uri != "" {
+        let a = Dict.new()
+        a.set("S", .Name("URI"))
+        a.set("URI", text_obj(uri))
+        x.set("A", .Dict(move a))
+    }
+    if color[0] != 0.0 || color[1] != 0.0 || color[2] != 0.0 { x.set("C", .Array([num_obj(c) for c in color])) }
+    if flags != 0 { x.set("F", .Int(flags)) }
+    let last = if as_dict(d.at(up)) is .Some(p) { ref_of(p, "Last") } else { Option<u32>.None }
+    if last is .Some(l) { x.set("Prev", Obj.Ref { num: l, gen: 0 }) }
+    let num = d.add(.Dict(move x))?
+    if !open { let _ = d.folded.insert(num) }
+    if last is .Some(l) { let _ = d.set_key(l, "Next", Obj.Ref { num, gen: 0 }) }
+    else { let _ = d.set_key(up, "First", Obj.Ref { num, gen: 0 }) }
+    let _ = d.set_key(up, "Last", Obj.Ref { num, gen: 0 })
+    // Every open ancestor shows one more line. A closed one stores the count as a negative.
+    let at = up
+    for _ in 0..MAX_DEPTH {
+        let next: u32 = 0
+        let count: i64 = 0
+        if as_dict(d.at(at)) is .Some(p) { count = d.get_int(p, "Count") ?? 0; next = ref_of(p, "Parent") ?? 0 }
+        let closed = count < 0 || d.folded.contains(at)
+        let _ = d.set_key(at, "Count", .Int(if closed { count - 1 } else { count + 1 }))
+        if closed || next == 0 { break }
+        at = next
+    }
+    num
+}
+
+// ---- Page labels -----------------------------------------------------------------------------
+
+/// The label of every page, such as `iv` or `A-3`. Pages without a rule are numbered from 1.
+pub fn Doc.page_labels(d: Doc) -> Vec<str> {
+    let n = d.pages.len()
+    let rules: Vec<(u64, str, str, u64)> = []
+    if d.root() is .Some(root) && root.get("PageLabels") is .Some(t) {
+        let seen: Set<u32> = Set.new()
+        d.walk_labels(t, 0, mut seen, mut rules)
+    }
+    rules.sort_by_key { r => r.0 }
+    let out: Vec<str> = Vec.with_capacity(n)
+    let r: u64 = 0
+    for i in 0..n {
+        while r < rules.len() && rules[r].0 <= i { r += 1 }
+        if r == 0 { out.push("${i + 1}"); continue }
+        let rule = rules[r - 1].clone()
+        let text = rule.1.clone()
+        push_number(mut text, rule.2, rule.3 + (i - rule.0))
+        out.push(move text)
+    }
+    out
+}
+
+priv fn Doc.walk_labels(d: Doc, node: Obj, depth: u64, mut seen: Set<u32>, mut out: Vec<(u64, str, str, u64)>) {
+    if depth > 32 { return }
+    if node is .Ref { num, .. } && !seen.insert(num) { return }
+    let .Some(x) = as_dict(d.resolve(node)) else { return }
+    if d.get(x, "Nums") is .Array(xs) {
+        for i in 0..(xs.len() / 2) {
+            let from = as_int(d.resolve(xs[i * 2])) ?? continue
+            let .Some(r) = as_dict(d.resolve(xs[i * 2 + 1])) else { continue }
+            if from < 0 { continue }
+            let start = std.num.clamp(d.get_int(r, "St") ?? 1, 0, 1_000_000_000).to_u64()
+            out.push((from.to_u64(), d.get_text(r, "P"), d.get_name(r, "S"), start))
+        }
+    }
+    if d.get(x, "Kids") is .Array(ks) { for k in ks { d.walk_labels(k, depth + 1, mut seen, mut out) } }
+}
+
+priv const ROMAN: [(u64, str); 13] = [
+    (1000, "m"), (900, "cm"), (500, "d"), (400, "cd"), (100, "c"), (90, "xc"), (50, "l"), (40, "xl"), (10, "x"),
+    (9, "ix"), (5, "v"), (4, "iv"), (1, "i"),
+]
+
+priv fn push_number(mut out: str, style: str, n: u64) {
+    match style {
+        "D" => out.push("$n")
+        "r" | "R" => {
+            if n >= 100_000 { out.push("$n"); return }
+            let left = n
+            let s = ""
+            for r in ROMAN { while left >= r.0 { s.push(r.1); left -= r.0 } }
+            out.push(if style == "R" { std.text.ascii_upper_str(s) } else { s.clone() })
+        }
+        "a" | "A" => {
+            // a..z, then aa..zz, then aaa..zzz.
+            if n == 0 || n > 2600 { out.push("$n"); return }
+            let c: u8 = (if style == "A" { 'A' } else { 'a' }) + ((n - 1) % 26).to_u8()
+            for _ in 0..=((n - 1) / 26) { out.push_byte(c) }
+        }
+        _ => {}
+    }
+}
+
+// ---- Attachments -----------------------------------------------------------------------------
+
+@derive(std.Json)
+pub struct Attachment { pub name: str, pub num: u32, pub size: i64, pub description: str }
+
+/// Embedded files, from the name tree and from file attachment annotations.
+pub fn Doc.attachments(d: Doc) -> Vec<Attachment> {
+    let out: Vec<Attachment> = []
+    if d.root() is .Some(root) && d.get_dict(root, "Names") is .Some(names) && names.get("EmbeddedFiles") is .Some(t) {
+        for e in d.name_tree(t) { d.read_file_spec(e.1, text_of(e.0), mut out) }
+    }
+    for p in d.pages {
+        let .Some(page) = as_dict(d.at(p)) else { continue }
+        let .Array(xs) = d.get(page, "Annots") else { continue }
+        for a in xs {
+            let .Some(x) = as_dict(d.resolve(a)) else { continue }
+            if d.get_name(x, "Subtype") == "FileAttachment" && x.get("FS") is .Some(fs) { d.read_file_spec(fs, "", mut out) }
+        }
+    }
+    out
+}
+
+priv fn Doc.read_file_spec(d: Doc, spec: Obj, key: str, mut out: Vec<Attachment>) {
+    let .Some(x) = as_dict(d.resolve(spec)) else { return }
+    let .Some(ef) = d.get_dict(x, "EF") else { return }
+    let num = ref_of(ef, "UF") ?? ref_of(ef, "F") ?? return
+    let .Some(s) = as_dict(d.at(num)) else { return }
+    let name = d.get_text(x, "UF")
+    if name == "" { name = d.get_text(x, "F") }
+    if name == "" { name = key.clone() }
+    let size: i64 = -1
+    if d.get_dict(s, "Params") is .Some(p) { size = d.get_int(p, "Size") ?? -1 }
+    for a in out { if a.num == num { return } }
+    out.push(Attachment { name, num, size, description: d.get_text(x, "Desc") })
+}
+
+/// Embeds a file and returns the object number of its file specification.
+pub fn Doc.attach(mut d: Doc, name: str, data: [u8], mime: str, description: str) -> u32 fails { Error } {
+    let s = Dict.new()
+    s.set("Type", .Name("EmbeddedFile"))
+    if mime != "" { let raw: [u8] = mime; s.set("Subtype", .Name(escape_name(raw))) }
+    let params = Dict.new()
+    params.set("Size", .Int(data.len().to_i64()))
+    params.set("CheckSum", .Str(std.crypto.md5(data)[..].to_vec()))
+    s.set("Params", .Dict(move params))
+    let file = d.add_packed(move s, data.to_vec())?
+    let ef = Dict.new()
+    ef.set("F", Obj.Ref { num: file, gen: 0 })
+    ef.set("UF", Obj.Ref { num: file, gen: 0 })
+    let spec = Dict.new()
+    spec.set("Type", .Name("Filespec"))
+    spec.set("F", text_obj(name))
+    spec.set("UF", text_obj(name))
+    if description != "" { spec.set("Desc", text_obj(description)) }
+    spec.set("EF", .Dict(move ef))
+    let num = d.add(.Dict(move spec))?
+    let names = d.child(d.root_num()?, "Names", Dict.new())?
+    let list = if as_dict(d.at(names)) is .Some(x) && x.get("EmbeddedFiles") is .Some(t) { d.name_tree(t) } else { [] }
+    list.push((text_bytes(name), Obj.Ref { num, gen: 0 }))
+    let _ = d.set_key(names, "EmbeddedFiles", .Dict(name_node(move list)))
+    num
+}
+
+/// A name tree with a single node, sorted by key as the format demands.
+pub fn name_node(move list: Vec<(Vec<u8>, Obj)>) -> Dict {
+    list.sort_by_key { e => e.0.clone() }
+    let xs: Vec<Obj> = Vec.with_capacity(list.len() * 2)
+    for e in move list {
+        let (k, v) = move e
+        xs.push(.Str(move k))
+        xs.push(move v)
+    }
+    let x = Dict.new()
+    x.set("Names", .Array(move xs))
+    x
+}
+
+/// Adds a named destination.
+pub fn Doc.add_named_dest(mut d: Doc, name: str, move dest: Obj) fails { Error } {
+    let names = d.child(d.root_num()?, "Names", Dict.new())?
+    let list = if as_dict(d.at(names)) is .Some(x) && x.get("Dests") is .Some(t) { d.name_tree(t) } else { [] }
+    let key = text_bytes(name)
+    list.retain { e => !std.bytes.eq(e.0, key) }
+    list.push((key, move dest))
+    let _ = d.set_key(names, "Dests", .Dict(name_node(move list)))
+}

@@ -1,0 +1,459 @@
+/// Fonts, as far as text extraction needs them: character codes to Unicode, and widths.
+namespace bpypdf
+
+/// Entries written while expanding CMap and width ranges, per font.
+priv const MAX_RANGE_WORK: u64 = 2_000_000
+
+/// Text for character codes. A value is a scalar, or `POOL` plus an index into `pool`.
+pub struct CodeMap {
+    pub table: Vec<u32>
+    pub pool: Vec<str>
+    priv work: u64
+}
+
+pub const POOL: u32 = 0x8000_0000
+
+pub fn CodeMap.new() -> CodeMap { CodeMap { table: [], pool: [], work: 0 } }
+
+@inline
+pub fn CodeMap.get(m: CodeMap, code: u32) -> u32 {
+    let c = code.to_u64()
+    if c < m.table.len() { m.table[c] } else { 0 }
+}
+
+pub fn CodeMap.put(mut m: CodeMap, code: u32, value: u32) {
+    let c = code.to_u64()
+    if c > 0xffff || m.work > MAX_RANGE_WORK { return }
+    m.work += 1
+    while m.table.len() <= c { m.table.push(0) }
+    m.table[c] = value
+}
+
+/// Maps a code to text given as UTF-16BE, the way CMaps store it.
+priv fn CodeMap.put_text(mut m: CodeMap, code: u32, utf16: [u8], add: u32) {
+    if code > 0xffff || m.work > MAX_RANGE_WORK { return }
+    let s = ""
+    // One byte is not valid UTF-16, but some writers use it for plain characters.
+    if utf16.len() == 1 { s.push_scalar(utf16[0].to_u32() + add) } else { push_utf16(mut s, utf16, true) }
+    let n: u64 = 0
+    let first: u32 = 0
+    for c in s.chars() {
+        let v: u32 = c
+        if n == 0 { first = v }
+        n += 1
+    }
+    if n == 0 { return }
+    if n == 1 {
+        let v = if utf16.len() == 1 { first } else { first + add }
+        if v == 0 || v > 0x10ffff { return }
+        m.put(code, v)
+        return
+    }
+    if add > 0 {
+        // A range counts up in the last character only.
+        let last: u32 = 0
+        let head = ""
+        let i: u64 = 0
+        for c in s.chars() {
+            let v: u32 = c
+            i += 1
+            if i == n { last = v } else { head.push_scalar(v) }
+        }
+        head.push_scalar(last + add)
+        s = head
+    }
+    if s.len() > 512 { return }
+    m.pool.push(s)
+    m.put(code, POOL + (m.pool.len() - 1).to_u32())
+}
+
+pub struct Font {
+    pub name: str
+    /// Codes are two bytes, or follow `spaces`.
+    pub wide: bool
+    /// Code lengths from the CMap: length in bytes, lowest and highest code.
+    pub spaces: Vec<(u64, u32, u32)>
+    pub text: CodeMap
+    /// Codes are UTF-16BE themselves, used where `text` has no entry.
+    pub utf16: bool
+    /// Character code to CID, when the CMap is embedded. Empty means they are equal.
+    pub cids: Vec<u32>
+    /// Widths in text space units (1.0 is one em), by code for simple fonts and by CID otherwise.
+    pub widths: Vec<f64>
+    pub missing: f64
+    pub vertical: bool
+    pub ascent: f64
+    pub descent: f64
+    pub space: f64
+}
+
+priv fn code_of(b: [u8]) -> u32 {
+    let v: u32 = 0
+    for i in 0..std.num.min(b.len(), 4) { v = (v & 0xff_ffff) << 8 | b[i].to_u32() }
+    v
+}
+
+/// Reads a CMap: `/ToUnicode` text, code lengths, and for embedded encodings the CIDs.
+priv fn read_cmap(src: [u8], mut text: CodeMap, mut spaces: Vec<(u64, u32, u32)>, mut cids: CodeMap) fails { Error } {
+    let p: u64 = 0
+    let args: Vec<Obj> = []
+    while true {
+        match move next_token(src, mut p, 0, false)? {
+            .End => break
+            .Value(v) => {
+                args.push(move v)
+                // Lists are at most 100 entries of 3; anything longer has no closing operator.
+                if args.len() > 400_000 { args.clear() }
+            }
+            .Word { start, end } => {
+                let w = src[start..end]
+                if std.bytes.eq(w, b"endbfchar") {
+                    for i in 0..(args.len() / 2) {
+                        if args[i * 2] is .Str(c) {
+                            match args[i * 2 + 1] {
+                                .Str(t) => text.put_text(code_of(c), t, 0)
+                                .Name(n) => { let v = glyph_char(n); if v != 0 { text.put(code_of(c), v) } }
+                                _ => {}
+                            }
+                        }
+                    }
+                } else if std.bytes.eq(w, b"endbfrange") {
+                    for i in 0..(args.len() / 3) { bf_range(args[i * 3], args[i * 3 + 1], args[i * 3 + 2], mut text) }
+                } else if std.bytes.eq(w, b"endcodespacerange") {
+                    for i in 0..(args.len() / 2) {
+                        if args[i * 2] is .Str(a) && args[i * 2 + 1] is .Str(b) && a.len() > 0 && a.len() <= 4 && spaces.len() < 64 {
+                            spaces.push((a.len(), code_of(a), code_of(b)))
+                        }
+                    }
+                } else if std.bytes.eq(w, b"endcidrange") {
+                    for i in 0..(args.len() / 3) {
+                        if args[i * 3] is .Str(a) && args[i * 3 + 1] is .Str(b) && args[i * 3 + 2] is .Int(first) && first >= 0 && first < 65536 {
+                            let lo = code_of(a)
+                            let hi = std.num.min(code_of(b), 0xffff)
+                            let v = first.to_u32()
+                            for c in lo..(std.num.max(hi, lo) + 1) { if c > hi { break }; cids.put(c, v + (c - lo) + 1) }
+                        }
+                    }
+                } else if std.bytes.eq(w, b"endcidchar") {
+                    for i in 0..(args.len() / 2) {
+                        if args[i * 2] is .Str(a) && args[i * 2 + 1] is .Int(v) && v >= 0 && v < 65536 { cids.put(code_of(a), v.to_u32() + 1) }
+                    }
+                }
+                args.clear()
+            }
+            _ => {}
+        }
+    }
+}
+
+priv fn bf_range(from: Obj, to: Obj, what: Obj, mut text: CodeMap) {
+    let .Str(a) = from else { return }
+    let .Str(b) = to else { return }
+    let lo = code_of(a)
+    let hi = std.num.min(code_of(b), 0xffff)
+    if lo > hi { return }
+    match what {
+        .Str(t) => for c in lo..=hi { text.put_text(c, t, c - lo) }
+        .Array(xs) => {
+            for i in 0..xs.len() {
+                if xs[i] is .Str(t) && i <= (hi - lo).to_u64() { text.put_text(lo + i.to_u32(), t, 0) }
+            }
+        }
+        _ => {}
+    }
+}
+
+/// The character a glyph name stands for, or zero.
+pub fn glyph_char(name: str) -> u32 {
+    let b: [u8] = name
+    // Only the part before a dot counts: `a.sc` is an `a`.
+    let end = std.bytes.find(b, 0, b.len(), b".")
+    if end == 0 { return 0 }
+    let base = b[..end]
+    let lo: u64 = 0
+    let hi = GLYPHS.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        let g: [u8] = GLYPHS[mid].0
+        match std.bytes.cmp(g, base) {
+            .Less => lo = mid + 1
+            .Greater => hi = mid
+            .Equal => return GLYPHS[mid].1
+        }
+    }
+    if base.len() >= 7 && std.bytes.starts_with(base, b"uni") { return hex_scalar(base[3..7]) }
+    if base.len() >= 5 && base.len() <= 7 && base[0] == 'u' { return hex_scalar(base[1..]) }
+    0
+}
+
+priv fn hex_scalar(b: [u8]) -> u32 {
+    let v: u32 = 0
+    for x in b { let h = hex_value(x); if h > 15 { return 0 }; v = v * 16 + h.to_u32() }
+    if v >= 0xd800 && v < 0xe000 || v > 0x10ffff { 0 } else { v }
+}
+
+/// Puts the text for a glyph name, taking `f_i` apart.
+priv fn put_glyph(mut m: CodeMap, code: u32, name: str) {
+    let c = glyph_char(name)
+    if c != 0 { m.put(code, c); return }
+    let b: [u8] = name
+    if std.bytes.find(b, 0, b.len(), b"_") < b.len() {
+        let s = ""
+        let from: u64 = 0
+        while from < b.len() {
+            let to = std.bytes.find(b, from, b.len(), b"_")
+            let part = glyph_char(std.text.from_utf8_lossy(b[from..to]))
+            if part != 0 { s.push_scalar(part) }
+            from = to + 1
+        }
+        if s != "" { m.pool.push(s); m.put(code, POOL + (m.pool.len() - 1).to_u32()); return }
+    }
+    // A name we cannot read hides whatever the base encoding had there.
+    m.put(code, 0)
+}
+
+/// The base font name without a subset prefix such as `ABCDEF+`.
+priv fn plain_name(name: str) -> str {
+    let b: [u8] = name
+    if b.len() > 7 && b[6] == '+' { return std.text.from_utf8_lossy(b[7..]) }
+    name.clone()
+}
+
+/// Which standard width table fits a font name: an index into `CORE_WIDTHS`, 100 for Courier.
+pub fn core_font(name: str) -> Option<u64> {
+    let n = std.text.ascii_lower_str(name)
+    let bold = n.contains("bold")
+    let slant = n.contains("italic") || n.contains("oblique")
+    if n.contains("courier") { return .Some(100) }
+    if n.contains("helvetica") || n.contains("arial") || n == "helv" || n == "hebo" { return .Some(if bold || n == "hebo" { 1 } else { 0 }) }
+    if n.contains("times") || n == "tiro" { return .Some(if bold && slant { 5 } else if slant { 4 } else if bold { 3 } else { 2 }) }
+    if n == "symbol" || n == "symb" { return .Some(6) }
+    if n.contains("zapfdingbats") || n == "zadb" { return .Some(7) }
+    .None
+}
+
+/// Width of code `c` in a standard font, in em.
+pub fn core_width(table: u64, c: u64) -> f64 {
+    if table == 100 { return 0.6 }
+    if c < 32 || c > 255 { return 0.0 }
+    CORE_WIDTHS[table][c - 32].to_f64() / 1000.0
+}
+
+pub fn Doc.read_font(d: Doc, x: Dict) -> Font fails { Error } {
+    let f = Font {
+        name: plain_name(d.get_text(x, "BaseFont")), wide: false, spaces: [], text: CodeMap.new(), utf16: false, cids: [],
+        widths: [], missing: 0.0, vertical: false, ascent: 0.75, descent: -0.25, space: 0.0,
+    }
+    let kind = d.get_name(x, "Subtype")
+    let spaces: Vec<(u64, u32, u32)> = []
+    let ignore = CodeMap.new()
+    if d.get(x, "ToUnicode") is .Stream(s) {
+        let src = d.soft_decode(s)?
+        read_cmap(src, mut f.text, mut spaces, mut ignore)?
+    }
+    if kind == "Type0" { d.read_wide_font(x, mut f)? } else { d.read_simple_font(x, kind, mut f)? }
+    if f.space <= 0.0 || f.space > 2.0 { f.space = 0.25 }
+    f
+}
+
+/// Decoded data, or nothing when the stream is broken. Limits still count.
+priv fn Doc.soft_decode(d: Doc, s: Stream) -> Vec<u8> fails { Error } {
+    try { d.decode(s, MAX_STREAM / 4)?.bytes } catch {
+        Error.Limit(m) => fail Error.Limit(m)
+        _ => []
+    }
+}
+
+priv fn Doc.read_metrics(d: Doc, desc: Dict, mut f: Font) {
+    let up = as_num(d.get(desc, "Ascent")) ?? 0.0
+    let down = as_num(d.get(desc, "Descent")) ?? 0.0
+    if up > 300.0 && up < 1500.0 { f.ascent = up / 1000.0 }
+    if down > 0.0 { down = 0.0 - down }
+    if down < -50.0 && down > -800.0 { f.descent = down / 1000.0 }
+    f.missing = std.num.clamp(as_num(d.get(desc, "MissingWidth")) ?? 0.0, 0.0, 5000.0) / 1000.0
+}
+
+priv fn Doc.read_simple_font(d: Doc, x: Dict, kind: str, mut f: Font) fails { Error } {
+    let symbolic = false
+    let file: Vec<u8> = []
+    if d.get_dict(x, "FontDescriptor") is .Some(desc) {
+        d.read_metrics(desc, mut f)
+        symbolic = ((d.get_int(desc, "Flags") ?? 0) & 4) != 0
+        if f.text.table.is_empty() && !x.has("Encoding") && d.get(desc, "FontFile") is .Stream(s) { file = d.soft_decode(s)? }
+    }
+    let core = core_font(f.name)
+    d.simple_encoding(x, core, file, mut f)
+
+    let scale = 0.001
+    if kind == "Type3" {
+        scale = d.read_mat(d.get(x, "FontMatrix")).a
+        if scale < 0.0 { scale = 0.0 - scale }
+    }
+    f.widths = Vec.filled(256, f.missing)
+    let first = d.get_int(x, "FirstChar") ?? 0
+    if d.get(x, "Widths") is .Array(ws) {
+        for i in 0..std.num.min(ws.len(), 256) {
+            let c = first + i.to_i64()
+            if c >= 0 && c < 256 { f.widths[c.to_u64()] = std.num.clamp((as_num(d.resolve(ws[i])) ?? 0.0) * scale, -20.0, 20.0) }
+        }
+    } else {
+        let table = core ?? 0
+        for c in 32..256u64 { f.widths[c] = core_width(table, c) }
+    }
+    f.space = f.widths[32]
+}
+
+/// Fills in the characters that `/ToUnicode` did not cover.
+priv fn Doc.simple_encoding(d: Doc, x: Dict, core: Option<u64>, file: [u8], mut f: Font) {
+    let m = CodeMap.new()
+    let base = d.get_name(x, "Encoding")
+    let enc = d.get_dict(x, "Encoding")
+    if enc is .Some(e) { base = d.get_name(e, "BaseEncoding") }
+    for c in 0..256u64 {
+        let v = match base {
+            "WinAnsiEncoding" => WIN_ANSI[c]
+            "MacRomanEncoding" => MAC_ROMAN[c]
+            _ => match core { .Some(6) => SYMBOL[c], .Some(7) => DINGBATS[c], _ => STANDARD[c] }
+        }
+        m.put(c.to_u32(), v.to_u32())
+    }
+    if !file.is_empty() { type1_encoding(file, mut m) }
+    if enc is .Some(e) && d.get(e, "Differences") is .Array(xs) {
+        let code: i64 = 0
+        for v in xs {
+            match d.resolve(v) {
+                .Int(i) => code = i
+                .Name(n) => {
+                    if code >= 0 && code < 256 { put_glyph(mut m, code.to_u32(), text_of(unescape_name(n))) }
+                    if code < 256 { code += 1 }
+                }
+                _ => {}
+            }
+        }
+    }
+    for c in 0..256u32 {
+        if f.text.get(c) != 0 { continue }
+        let v = m.get(c)
+        if v == 0 { continue }
+        if v >= POOL {
+            f.text.pool.push(m.pool[(v - POOL).to_u64()].clone())
+            f.text.put(c, POOL + (f.text.pool.len() - 1).to_u32())
+        } else {
+            f.text.put(c, v)
+        }
+    }
+}
+
+/// The `dup 65 /A put` lines in the plain part of a Type 1 font file.
+priv fn type1_encoding(file: [u8], mut m: CodeMap) {
+    let n = file.len()
+    let stop = std.bytes.find(file, 0, n, b"eexec")
+    let p = std.bytes.find(file, 0, stop, b"/Encoding")
+    while p < stop {
+        p = std.bytes.find(file, p, stop, b"dup")
+        if p >= stop { break }
+        p = skip_space(file, p + 3)
+        let code = read_uint(file, mut p) ?? continue
+        p = skip_space(file, p)
+        if p < stop && file[p] == '/' && code < 256 {
+            let from = p + 1
+            p = from
+            while p < stop && is_regular(file[p]) { p += 1 }
+            put_glyph(mut m, code.to_u32(), std.text.from_utf8_lossy(file[from..p]))
+        }
+    }
+}
+
+priv fn Doc.read_wide_font(d: Doc, x: Dict, mut f: Font) fails { Error } {
+    f.wide = true
+    match d.get(x, "Encoding") {
+        .Name(n) => {
+            f.vertical = n.ends_with("-V")
+            f.utf16 = n.contains("UCS2") || n.contains("UTF16") || n.starts_with("Identity")
+        }
+        .Stream(s) => {
+            let src = d.soft_decode(s)?
+            let cids = CodeMap.new()
+            let ignore = CodeMap.new()
+            read_cmap(src, mut ignore, mut f.spaces, mut cids)?
+            f.cids = cids.table.clone()
+            f.vertical = (d.get_int(s.dict, "WMode") ?? 0) == 1
+        }
+        _ => f.utf16 = true
+    }
+    f.missing = 1.0
+    let .Array(kids) = d.get(x, "DescendantFonts") else { return }
+    if kids.is_empty() { return }
+    let .Some(cid) = as_dict(d.resolve(kids[0])) else { return }
+    if d.get_dict(cid, "FontDescriptor") is .Some(desc) { d.read_metrics(desc, mut f) }
+    f.missing = std.num.clamp(as_num(d.get(cid, "DW")) ?? 1000.0, 0.0, 5000.0) / 1000.0
+    let .Array(ws) = d.get(cid, "W") else { return }
+    let i: u64 = 0
+    let work: u64 = 0
+    while i + 1 < ws.len() && work < MAX_RANGE_WORK {
+        let first = as_int(d.resolve(ws[i])) ?? break
+        if first < 0 || first > 0xffff { break }
+        let lo = first.to_u64()
+        match d.resolve(ws[i + 1]) {
+            .Array(list) => {
+                for k in 0..list.len() {
+                    if lo + k > 0xffff { break }
+                    f.set_width(lo + k, as_num(d.resolve(list[k])) ?? 1000.0)
+                }
+                work += list.len() + 1
+                i += 2
+            }
+            .Int(last) => {
+                if i + 2 >= ws.len() { break }
+                let w = as_num(d.resolve(ws[i + 2])) ?? 1000.0
+                let hi = std.num.clamp(last, first - 1, 0xffff)
+                for c in first..=hi { f.set_width(c.to_u64(), w) }
+                work += (hi - first + 2).to_u64()
+                i += 3
+            }
+            _ => break
+        }
+    }
+    for c in 0..std.num.min(f.text.table.len(), f.widths.len()) {
+        if f.text.table[c] == 32 && f.cids.is_empty() { f.space = f.widths[c] }
+    }
+}
+
+priv fn Font.set_width(mut f: Font, cid: u64, w: f64) {
+    while f.widths.len() <= cid { f.widths.push(f.missing) }
+    f.widths[cid] = std.num.clamp(w, -20000.0, 20000.0) / 1000.0
+}
+
+/// Width of a character code in em.
+@inline
+pub fn Font.width(f: Font, code: u32) -> f64 {
+    let c = code.to_u64()
+    if f.wide && !f.cids.is_empty() { c = if c < f.cids.len() && f.cids[c] > 0 { f.cids[c].to_u64() - 1 } else { 0 } }
+    if c < f.widths.len() { f.widths[c] } else { f.missing }
+}
+
+/// Reads the next character code of `s` at `i`: the code and how many bytes it took.
+@inline
+pub fn Font.next_code(f: Font, s: [u8], i: u64) -> (u32, u64) {
+    if !f.wide { return (s[i].to_u32(), 1) }
+    if f.spaces.is_empty() {
+        if i + 1 < s.len() { return (s[i].to_u32() << 8 | s[i + 1].to_u32(), 2) }
+        return (s[i].to_u32(), 1)
+    }
+    let v: u32 = 0
+    for n in 1..5u64 {
+        if i + n > s.len() { break }
+        v = (v & 0xff_ffff) << 8 | s[i + n - 1].to_u32()
+        for r in f.spaces { if r.0 == n && v >= r.1 && v <= r.2 { return (v, n) } }
+    }
+    let n = std.num.min(f.spaces[0].0, s.len() - i)
+    (code_of(s[i..(i + n)]), n)
+}
+
+/// Text of a code: a scalar, a `POOL` index into `f.text.pool`, or zero.
+@inline
+pub fn Font.char(f: Font, code: u32) -> u32 {
+    let v = f.text.get(code)
+    if v == 0 && f.utf16 && f.text.table.is_empty() && code >= 32 && !(code >= 0xd800 && code < 0xe000) { return code }
+    v
+}

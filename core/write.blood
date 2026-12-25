@@ -1,0 +1,342 @@
+/// Writing a document: unused objects are dropped and the rest is numbered from 1.
+namespace bpypdf
+
+/// Objects per object stream.
+priv const PER_STREAM: u64 = 200
+
+/// `pack` writes object streams and compresses what is not compressed yet (PDF 1.5).
+pub fn Doc.save(mut d: Doc, pack: bool) -> Vec<u8> fails { Error } {
+    d.need_open()?
+    let _ = d.root_num()?
+    d.sync_pages()?
+    let live = d.reachable()
+    let e = Emit.new()
+    e.map = Vec.filled(d.index.len(), 0u32)
+    e.map[0] = 0
+    let count: u32 = 0
+    for i in live { count += 1; e.map[d.nums[i].to_u64()] = count }
+    e.out.reserve(d.data.len() + 1024)
+    e.out.push_str("%PDF-${d.out_version(pack)}\n%")
+    e.out.push_bytes([0xe2, 0xe3, 0xcf, 0xd3, '\n'])
+    let lock_num: u32 = 0
+    if d.lock is .Some(l) {
+        e.lock = .Some(l.clone())
+        e.rnd = d.rnd.clone()
+        count += 1
+        lock_num = count
+    }
+    // Offset of each object, or its object stream and place in it.
+    let places: Vec<(u64, u64)> = Vec.filled(count.to_u64() + 1, (0u64, 0u64))
+    let small: Vec<u64> = []
+    for i in live {
+        let num = e.map[d.nums[i].to_u64()]
+        match d.objs[i] {
+            .Stream(s) => {
+                places[num.to_u64()] = (e.out.len(), 0)
+                d.write_stream(mut e, num, s, pack)
+            }
+            o => {
+                if pack { small.push(i); continue }
+                places[num.to_u64()] = (e.out.len(), 0)
+                e.num = num
+                e.out.push_str("$num 0 obj\n")
+                e.value(o)
+                e.out.push_str("\nendobj\n")
+            }
+        }
+    }
+    if lock_num > 0 {
+        places[lock_num.to_u64()] = (e.out.len(), 0)
+        e.out.push_str("$lock_num 0 obj\n")
+        // This dictionary is never encrypted itself.
+        e.num = 0
+        if d.lock is .Some(l) { e.dict(l.handler.dict(), "") }
+        e.out.push_str("\nendobj\n")
+    }
+    let trailer = d.out_trailer(e.map)
+    if pack {
+        d.write_packed(mut e, small, mut places, count, lock_num, trailer)
+    } else {
+        let at = e.out.len()
+        e.out.push_str("xref\n0 ${count + 1}\n0000000000 65535 f \n")
+        for n in 1..places.len() { push_padded(mut e.out, places[n].0, 10); e.out.push_str(" 00000 n \n") }
+        e.out.push_str("trailer\n")
+        e.num = 0
+        d.write_trailer(mut e, trailer, count, lock_num)
+        e.out.push_str("\nstartxref\n$at\n%%EOF\n")
+    }
+    if d.lock.is_some() { d.rnd = e.rnd.clone() }
+    let Emit { out, .. } = move e
+    out.into_vec()
+}
+
+priv fn push_padded(mut out: std.bytes.Bytes, v: u64, width: u64) {
+    let digits: [u8; 20] = ['0'; 20]
+    let x = v
+    for i in 0..width { digits[width - 1 - i] = '0' + (x % 10).to_u8(); x = x / 10 }
+    out.push_bytes(digits[..width])
+}
+
+/// At least the version that the features in use need.
+priv fn Doc.out_version(d: Doc, pack: bool) -> str {
+    let v = if d.version.len() >= 3 { d.version.clone() } else { "1.7" }
+    if pack && v < "1.5" { v = "1.5" }
+    if d.lock is .Some(l) {
+        if l.handler.v >= 5 { v = "2.0" } else if v < "1.6" { v = "1.6" }
+    }
+    v
+}
+
+priv fn Doc.out_trailer(d: Doc, map: [u32]) -> Dict {
+    let t = Dict.new()
+    for key in ["Root", "Info", "ID"] {
+        if d.trailer.get(key) is .Some(v) {
+            if v is .Ref { num, .. } && map[std.num.min(num.to_u64(), map.len() - 1)] == 0 { continue }
+            t.set(key, v.to_owned())
+        }
+    }
+    if d.lock is .Some(l) { t.set("ID", .Array([.Str(l.handler.id.clone()), .Str(l.handler.id.clone())])) }
+    t
+}
+
+priv fn Doc.write_trailer(d: Doc, mut e: Emit, t: Dict, count: u32, lock_num: u32) {
+    e.out.push_str("<</Size ${count + 1}")
+    for x in t.items { e.out.push_str(" /${x.key} "); e.value(x.val) }
+    if lock_num > 0 { e.out.push_str(" /Encrypt $lock_num 0 R") }
+    e.out.push_str(">>")
+}
+
+/// Positions in `objs` of everything the catalog and `/Info` lead to, in file order.
+priv fn Doc.reachable(d: Doc) -> Vec<u64> {
+    let mark: Vec<bool> = Vec.filled(d.objs.len(), false)
+    let in_doc: Set<u32> = Set.with_capacity(d.pages.len())
+    for p in d.pages { let _ = in_doc.insert(p) }
+    let todo: Vec<u32> = []
+    for key in ["Root", "Info"] { if ref_of(d.trailer, key) is .Some(n) { todo.push(n) } }
+    while todo.try_pop() is .Some(num) {
+        let .Some(i) = d.slot(num) else { continue }
+        if mark[i] || d.objs[i] is .Null { continue }
+        // A removed page stays out, whatever still links to it.
+        if d.objs[i] is .Dict(x) && is_named(x, "Type", "Page") && !in_doc.contains(num) { continue }
+        mark[i] = true
+        collect_refs(d.objs[i], mut todo)
+    }
+    let out: Vec<u64> = []
+    for i in 0..mark.len() { if mark[i] { out.push(i) } }
+    out
+}
+
+priv fn collect_refs(o: Obj, mut out: Vec<u32>) {
+    match o {
+        .Ref { num, .. } => out.push(num)
+        .Array(xs) => for x in xs { collect_refs(x, mut out) }
+        .Dict(d) => for e in d.items { collect_refs(e.val, mut out) }
+        .Stream(s) => for e in s.dict.items { collect_refs(e.val, mut out) }
+        _ => {}
+    }
+}
+
+priv fn Doc.write_stream(d: Doc, mut e: Emit, num: u32, s: Stream, pack: bool) {
+    e.num = num
+    e.out.push_str("$num 0 obj\n")
+    if pack && !s.dict.has("Filter") {
+        let raw = d.raw(s)
+        let small = if raw.len() > 64 { deflate(raw, 6) } else { [] }
+        if small.len() > 0 && small.len() < raw.len() {
+            let x = s.dict.clone()
+            let _ = x.remove("DecodeParms")
+            x.set("Filter", .Name("FlateDecode"))
+            write_body(mut e, x, small)
+        } else {
+            write_body(mut e, s.dict, raw)
+        }
+        return
+    }
+    match s.data {
+        .Span { off, len } => write_body(mut e, s.dict, d.data.view_of()[off..(off + len)])
+        .Owned(v) => write_body(mut e, s.dict, v)
+        .Sealed { .. } => write_body(mut e, s.dict, d.raw(s))
+    }
+}
+
+/// The rest of a stream object: dictionary, true length, data.
+priv fn write_body(mut e: Emit, dict: Dict, data: [u8]) {
+    e.dict(dict, "Length")
+    e.out.truncate(e.out.len() - 2)
+    if e.num > 0 && e.lock.is_some() {
+        let x = e.seal(data)
+        e.out.push_str(" /Length ${x.len()}>>\nstream\n")
+        e.out.push_bytes(x)
+    } else {
+        e.out.push_str(" /Length ${data.len()}>>\nstream\n")
+        e.out.push_bytes(data)
+    }
+    e.out.push_str("\nendstream\nendobj\n")
+}
+
+/// The non-stream objects as object streams, then the cross-reference stream.
+priv fn Doc.write_packed(d: Doc, mut e: Emit, small: [u64], mut places: Vec<(u64, u64)>, count: u32, lock_num: u32, trailer: Dict) {
+    let last = count
+    let k: u64 = 0
+    while k < small.len() {
+        let end = std.num.min(k + PER_STREAM, small.len())
+        last += 1
+        places.push((e.out.len(), 0))
+        let head = std.bytes.Bytes.new()
+        let outer = std.mem.replace(mut e.out, std.bytes.Bytes.new())
+        // Strings in an object stream are covered by the encryption of the stream itself.
+        e.num = 0
+        for j in k..end {
+            let num = e.map[d.nums[small[j]].to_u64()]
+            places[num.to_u64()] = (last.to_u64(), j - k + 1)
+            head.push_str("$num ${e.out.len()} ")
+            e.value(d.objs[small[j]])
+            e.out.push_byte('\n')
+        }
+        let body = std.mem.replace(mut e.out, move outer)
+        let x = Dict.new()
+        x.set("Type", .Name("ObjStm"))
+        x.set("N", .Int((end - k).to_i64()))
+        x.set("First", .Int(head.len().to_i64()))
+        x.set("Filter", .Name("FlateDecode"))
+        head.push_bytes(body.view_of())
+        e.num = last
+        e.out.push_str("$last 0 obj\n")
+        write_body(mut e, x, deflate(head.view_of(), 6))
+        k = end
+    }
+    last += 1
+    let at = e.out.len()
+    places.push((at, 0))
+    let rows: Vec<u8> = Vec.with_capacity(places.len() * 7)
+    rows.push_bytes([0, 0, 0, 0, 0, 0, 0])
+    for n in 1..places.len() {
+        let p = places[n]
+        rows.push(if p.1 > 0 { 2 } else { 1 })
+        rows.push_u32_be((p.0 & 0xffff_ffff).to_u32())
+        rows.push_u16_be(if p.1 > 0 { (p.1 - 1).to_u16() } else { 0 })
+    }
+    let x = Dict.new()
+    x.set("Type", .Name("XRef"))
+    x.set("Size", .Int(last.to_i64() + 1))
+    x.set("W", .Array([.Int(1), .Int(4), .Int(2)]))
+    x.set("Filter", .Name("FlateDecode"))
+    for t in trailer.items { x.set(t.key, t.val.clone()) }
+    // The cross-reference stream is never encrypted. Its references are written by hand.
+    e.num = 0
+    let packed = deflate(rows, 6)
+    e.out.push_str("$last 0 obj\n")
+    e.dict(x, "")
+    e.out.truncate(e.out.len() - 2)
+    if lock_num > 0 { e.out.push_str(" /Encrypt $lock_num 0 R") }
+    e.out.push_str(" /Length ${packed.len()}>>\nstream\n")
+    e.out.push_bytes(packed)
+    e.out.push_str("\nendstream\nendobj\nstartxref\n$at\n%%EOF\n")
+}
+
+/// The `/Encrypt` dictionary for a handler made by [`Handler.create`].
+pub fn Handler.dict(h: Handler) -> Dict {
+    let x = Dict.new()
+    x.set("Filter", .Name("Standard"))
+    x.set("V", .Int(h.v))
+    x.set("R", .Int(h.r))
+    x.set("Length", .Int(h.length.to_i64() * 8))
+    x.set("P", .Int(h.p))
+    x.set("O", .Str(h.o.clone()))
+    x.set("U", .Str(h.u.clone()))
+    if h.v >= 5 {
+        x.set("OE", .Str(h.oe.clone()))
+        x.set("UE", .Str(h.ue.clone()))
+        x.set("Perms", .Str(h.perms.clone()))
+    }
+    let f = Dict.new()
+    f.set("CFM", .Name(if h.v >= 5 { "AESV3" } else { "AESV2" }))
+    f.set("AuthEvent", .Name("DocOpen"))
+    f.set("Length", .Int(h.length.to_i64()))
+    let cf = Dict.new()
+    cf.set("StdCF", .Dict(move f))
+    x.set("CF", .Dict(move cf))
+    x.set("StmF", .Name("StdCF"))
+    x.set("StrF", .Name("StdCF"))
+    x
+}
+
+/// Encrypts the document when it is saved. `seed` must be 32 random bytes.
+pub fn Doc.encrypt(mut d: Doc, user: [u8], owner: [u8], bits: u64, p: i64, seed: [u8]) fails { Error } {
+    if seed.len() < 32 { fail .Argument("encryption needs 32 random bytes") }
+    d.rnd = Entropy.new(seed)
+    let id = d.rnd.next()[..16].to_vec()
+    let (handler, key) = Handler.create(user, owner, bits, p, id, mut d.rnd)?
+    d.lock = .Some(Lock { handler, key })
+}
+
+/// Merges identical streams, fonts and graphics states. Returns how many objects went away.
+pub fn Doc.dedupe(mut d: Doc) -> u64 fails { Error } {
+    let gone: u64 = 0
+    // Merging two objects can make the objects that use them identical, so go round again.
+    for _ in 0..8 {
+        let first: Map<Vec<u8>, u32> = Map.new()
+        let to: Vec<u32> = Vec.filled(d.index.len(), 0u32)
+        let found: u64 = 0
+        for i in 0..d.objs.len() {
+            let sum = d.fingerprint(d.objs[i]) ?? continue
+            let num = d.nums[i]
+            if d.slot(num) != Option<u64>.Some(i) { continue }
+            if first.lookup(sum) is .Some(n) { to[num.to_u64()] = n; found += 1 } else { first.insert(move sum, num) }
+        }
+        if found == 0 { break }
+        gone += found
+        for i in 0..d.objs.len() {
+            let o = std.mem.replace(mut d.objs[i], .Null)
+            let moved = to[d.nums[i].to_u64()] != 0
+            d.objs[i] = if moved { Obj.Null } else { redirect(to, move o) }
+        }
+        d.trailer = match move redirect(to, .Dict(d.trailer.clone())) { .Dict(t) => t, _ => Dict.new() }
+        d.edits += 1
+        d.imports.clear()
+        d.closed.clear()
+    }
+    gone
+}
+
+/// A digest of objects that are safe to share. Pages, annotations and form fields are not.
+priv fn Doc.fingerprint(d: Doc, o: Obj) -> Option<Vec<u8>> {
+    let x = as_dict(o) ?? return .None
+    if o is .Dict(_) {
+        let kind = d.get_name(x, "Type")
+        if kind != "Font" && kind != "FontDescriptor" && kind != "ExtGState" && kind != "Encoding" { return .None }
+    }
+    let h = std.crypto.Sha256.new()
+    h.update(syntax(o))
+    if o is .Stream(s) { h.update(d.raw(s)) }
+    .Some(h.finish()[..].to_vec())
+}
+
+priv fn redirect(to: [u32], move o: Obj) -> Obj {
+    match move o {
+        .Ref { num, gen } => {
+            let n = num.to_u64()
+            if n < to.len() && to[n] != 0 { Obj.Ref { num: to[n], gen: 0 } } else { Obj.Ref { num, gen } }
+        }
+        .Array(xs) => {
+            let out: Vec<Obj> = Vec.with_capacity(xs.len())
+            for x in move xs { out.push(redirect(to, move x)) }
+            .Array(move out)
+        }
+        .Dict(x) => .Dict(redirect_dict(to, move x))
+        .Stream(s) => {
+            let Stream { dict, data } = move s
+            .Stream(Stream { dict: redirect_dict(to, move dict), data: move data })
+        }
+        other => other
+    }
+}
+
+priv fn redirect_dict(to: [u32], move d: Dict) -> Dict {
+    let out = Dict { items: Vec.with_capacity(d.items.len()) }
+    for e in move d.items {
+        let Entry { key, val } = move e
+        out.items.push(Entry { key: move key, val: redirect(to, move val) })
+    }
+    out
+}

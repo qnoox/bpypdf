@@ -86,7 +86,7 @@ pub enum Obj {
 pub fn Dict.new() -> Dict { Dict { items: [] } }
 pub fn Dict.len(d: Dict) -> u64 { d.items.len() }
 
-priv fn Dict.find(d: Dict, key: str) -> Option<u64> {
+pub fn Dict.find(d: Dict, key: str) -> Option<u64> {
     for i in 0..d.items.len() {
         if d.items[i].key == key { return .Some(i) }
     }

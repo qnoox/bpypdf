@@ -1,15 +1,290 @@
+/// The C ABI. Every export forwards to the engine; nothing is decided here.
+///
+/// A document lives behind a 64-bit handle that is checked on every use: a stale, forged or busy
+/// handle is refused. Calls return an `i64`:
+///
+/// - above zero: success, and the result (`n - 1` bytes) waits for `bpdf_take`
+/// - below zero: an error kind, with its message waiting for `bpdf_take`
+/// - zero: the engine trapped. The document is gone and `blood_last_trap_msg` says why
 namespace bpypdf.cabi
 
-/// Changes whenever an export changes shape; the Python side refuses any other value.
-@export("bpdf_abi_version")
-pub fn c_abi_version() -> u32 { 1 }
+/// Changes whenever an export changes shape. The Python side refuses any other value.
+priv const ABI_VERSION: u32 = 1
 
-@export("bpdf_probe")
-pub fn c_probe(data: [u8], mut out: [u8]) -> i64 {
-    let s = match (try bpypdf.Doc.open(data.to_vec(), "")) {
-        .Ok(d) => "ok v=${d.version} objs=${d.objs.len()} pages=${d.pages.len()} enc=${d.encrypted} access=${d.access} warn=${d.warnings}"
-        .Err(e) => "ERR ${e.message()}"
+priv const BAD_HANDLE: i64 = -1
+
+priv struct Session {
+    doc: bpypdf.Doc
+    out: Vec<u8>
+    fonts: bpypdf.FontCache
+    /// Error kind left by opening, or zero.
+    failed: i64
+}
+
+priv fn code_of(e: bpypdf.Error) -> i64 {
+    match e {
+        .NotPdf(_) => -2
+        .Malformed(_) => -3
+        .Limit(_) => -4
+        .Locked => -5
+        .Unsupported(_) => -6
+        .Argument(_) => -7
     }
-    let b: [u8] = s
-    std.slice.copy_bytes(mut out, b).to_i64() + 1
+}
+
+priv fn bytes_of(move s: str) -> Vec<u8> { let b: [u8] = s; b.to_vec() }
+
+priv fn text(b: [u8]) -> str { std.text.from_utf8_lossy(b) }
+
+/// Runs one operation on a document and keeps its result, or its error, for `bpdf_take`.
+priv fn with(h: u64, f: |mut Session| -> Result<Vec<u8>, bpypdf.Error>) -> i64 {
+    let .Some(s) = std.hot.try_box_take<Session>(h) else { return BAD_HANDLE }
+    s.out = []
+    let code = match move f(mut s) {
+        .Ok(v) => { s.out = move v; s.out.len().to_i64() + 1 }
+        .Err(e) => { s.out = bytes_of(e.message()); code_of(e) }
+    }
+    let _ = std.hot.try_box_put<Session>(h, move s)
+    code
+}
+
+/// The same with a second document that is only read.
+priv fn with_two(h: u64, other: u64, f: |mut Session, Session| -> Result<Vec<u8>, bpypdf.Error>) -> i64 {
+    let .Some(s) = std.hot.try_box_take<Session>(h) else { return BAD_HANDLE }
+    let .Some(o) = std.hot.try_box_take<Session>(other) else {
+        let _ = std.hot.try_box_put<Session>(h, move s)
+        return BAD_HANDLE
+    }
+    s.out = []
+    let code = match move f(mut s, o) {
+        .Ok(v) => { s.out = move v; s.out.len().to_i64() + 1 }
+        .Err(e) => { s.out = bytes_of(e.message()); code_of(e) }
+    }
+    let _ = std.hot.try_box_put<Session>(other, move o)
+    let _ = std.hot.try_box_put<Session>(h, move s)
+    code
+}
+
+priv fn store(move r: Result<bpypdf.Doc, bpypdf.Error>) -> u64 {
+    let s = match move r {
+        .Ok(d) => Session { doc: move d, out: [], fonts: bpypdf.FontCache.new(), failed: 0 }
+        .Err(e) => Session { doc: bpypdf.Doc.empty(), out: bytes_of(e.message()), fonts: bpypdf.FontCache.new(), failed: code_of(e) }
+    }
+    match move std.hot.try_box_new_shared<Session>(move s) { .Ok(h) => h, .Err(_) => 0 }
+}
+
+@export("bpdf_abi_version")
+pub fn c_abi_version() -> u32 { ABI_VERSION }
+
+// ---- Documents -------------------------------------------------------------------------------
+
+/// Opens a PDF. Always gives a handle; ask `bpdf_status` whether it worked. `id` tells documents
+/// apart when objects are copied, so it must be unique and not zero.
+@export("bpdf_open")
+pub fn c_open(data: [u8], password: [u8], id: u64) -> u64 {
+    store(try { let d = bpypdf.Doc.open(data.to_vec(), password)?; d.id = id; d })
+}
+
+@export("bpdf_new")
+pub fn c_new(id: u64) -> u64 { store(try { let d = bpypdf.Doc.blank()?; d.id = id; d }) }
+
+/// A copy that can be changed without touching the original.
+@export("bpdf_clone")
+pub fn c_clone(h: u64, id: u64) -> u64 {
+    let .Some(s) = std.hot.try_box_take<Session>(h) else { return 0 }
+    let made = store(try { s.doc.need_open()?; let d = s.doc.clone(); d.id = id; d })
+    let _ = std.hot.try_box_put<Session>(h, move s)
+    made
+}
+
+/// Zero when the document opened, else an error kind. The message waits for `bpdf_take`.
+@export("bpdf_status")
+pub fn c_status(h: u64) -> i64 { std.hot.try_with_box<Session, i64>(h) { s => s.failed } ?? BAD_HANDLE }
+
+/// Copies the waiting result into `out` and forgets it. Returns its size plus one.
+@export("bpdf_take")
+pub fn c_take(h: u64, mut out: [u8]) -> i64 {
+    let .Some(s) = std.hot.try_box_take<Session>(h) else { return BAD_HANDLE }
+    let n = std.slice.copy_bytes(mut out, s.out.view_of())
+    s.out = []
+    let _ = std.hot.try_box_put<Session>(h, move s)
+    n.to_i64() + 1
+}
+
+/// How many bytes wait for `bpdf_take`.
+@export("bpdf_waiting")
+pub fn c_waiting(h: u64) -> i64 { std.hot.try_with_box<Session, i64>(h) { s => s.out.len().to_i64() } ?? BAD_HANDLE }
+
+@export("bpdf_close")
+pub fn c_close(h: u64) -> u32 { if std.hot.try_box_drop<Session>(h) { 1 } else { 2 } }
+
+@export("bpdf_info")
+pub fn c_info(h: u64) -> i64 { with(h) { mut s => .Ok(bytes_of(std.json.encode(s.doc.info()))) } }
+
+/// Tries a password. The result is `0` (wrong), `1` (user) or `2` (owner).
+@export("bpdf_unlock")
+pub fn c_unlock(h: u64, password: [u8]) -> i64 {
+    with(h) { mut s => try { match s.doc.unlock(password)? { .None => b"0".to_vec(), .User => b"1".to_vec(), .Owner => b"2".to_vec() } } }
+}
+
+@export("bpdf_encrypt")
+pub fn c_encrypt(h: u64, user: [u8], owner: [u8], bits: u64, permissions: i64, seed: [u8]) -> i64 {
+    with(h) { mut s => try { s.doc.encrypt(user, owner, bits, permissions, seed)?; [] } }
+}
+
+/// The finished file. Bit 0 of `flags` packs objects into streams.
+@export("bpdf_save")
+pub fn c_save(h: u64, flags: u32) -> i64 { with(h) { mut s => try { s.doc.save((flags & 1) != 0)? } } }
+
+@export("bpdf_dedupe")
+pub fn c_dedupe(h: u64) -> i64 { with(h) { mut s => try { bytes_of("${s.doc.dedupe()?}") } } }
+
+// ---- Objects ---------------------------------------------------------------------------------
+
+/// JSON for the value at a path; see [`bpypdf.Doc.value_json`]. Bit 0 of `flags` follows a final reference.
+@export("bpdf_get")
+pub fn c_get(h: u64, num: u32, path: [u8], flags: u32) -> i64 {
+    with(h) { mut s => try { bytes_of(s.doc.value_json(num, text(path), (flags & 1) != 0)?) } }
+}
+
+@export("bpdf_set")
+pub fn c_set(h: u64, num: u32, path: [u8], value: [u8]) -> i64 {
+    with(h) { mut s => try { s.doc.set_value(num, text(path), .Some(bpypdf.parse_value(value)?))?; [] } }
+}
+
+@export("bpdf_remove")
+pub fn c_remove(h: u64, num: u32, path: [u8]) -> i64 { with(h) { mut s => try { s.doc.set_value(num, text(path), .None)?; [] } } }
+
+/// Adds an object from PDF syntax and returns its number.
+@export("bpdf_add")
+pub fn c_add(h: u64, value: [u8]) -> i64 {
+    with(h) { mut s => try { s.doc.need_open()?; bytes_of("${s.doc.add(bpypdf.parse_value(value)?)?}") } }
+}
+
+@export("bpdf_data")
+pub fn c_data(h: u64, num: u32, flags: u32) -> i64 { with(h) { mut s => try { s.doc.stream_data(num, (flags & 1) != 0)? } } }
+
+@export("bpdf_set_data")
+pub fn c_set_data(h: u64, num: u32, data: [u8]) -> i64 { with(h) { mut s => try { s.doc.set_stream_data(num, data)?; [] } } }
+
+/// Copies object `num` of `other`, with everything it needs, and returns its new number.
+@export("bpdf_import")
+pub fn c_import(h: u64, other: u64, num: u32) -> i64 {
+    with_two(h, other) { (mut s: Session, o: Session) -> Result<Vec<u8>, bpypdf.Error> => try { bytes_of("${s.doc.import_object(o.doc, num)?}") } }
+}
+
+// ---- Pages -----------------------------------------------------------------------------------
+
+/// The object numbers of all pages.
+@export("bpdf_pages")
+pub fn c_pages(h: u64) -> i64 { with(h) { mut s => try { s.doc.need_open()?; bytes_of(std.json.encode(s.doc.pages)) } } }
+
+/// Reorders, removes or repeats nothing: `list` must hold numbers of pages that are in the document.
+@export("bpdf_set_pages")
+pub fn c_set_pages(h: u64, list: [u32]) -> i64 { with(h) { mut s => try { s.doc.set_pages(list)?; [] } } }
+
+@export("bpdf_box")
+pub fn c_box(h: u64, num: u32, key: [u8]) -> i64 {
+    with(h) { mut s => try { s.doc.need_open()?; let r = s.doc.page_box(num, text(key)); bytes_of(std.json.encode([r.x0, r.y0, r.x1, r.y1].to_vec())) } }
+}
+
+@export("bpdf_add_blank")
+pub fn c_add_blank(h: u64, at: u64, width: f64, height: f64) -> i64 {
+    with(h) { mut s => try { bytes_of("${s.doc.add_blank(at, width, height)?}") } }
+}
+
+/// Copies pages. Flag bit 0 copies bookmarks; bit 1 puts them under a bookmark called `title`.
+@export("bpdf_append")
+pub fn c_append(h: u64, other: u64, list: [u64], at: u64, title: [u8], flags: u32) -> i64 {
+    with_two(h, other) { (mut s: Session, o: Session) -> Result<Vec<u8>, bpypdf.Error> => try {
+        let name: Option<str> = if (flags & 2) != 0 { .Some(text(title)) } else { .None }
+        bytes_of(std.json.encode(s.doc.append(o.doc, list, at, name, (flags & 1) != 0)?))
+    } }
+}
+
+priv fn mat_of(m: [f64]) -> bpypdf.Mat fails { bpypdf.Error } {
+    if m.len() != 6 { fail .Argument("a matrix has six numbers") }
+    for v in m { if v.is_nan() || v > 1.0e9 || v < -1.0e9 { fail .Argument("matrix value out of range") } }
+    bpypdf.Mat { a: m[0], b: m[1], c: m[2], d: m[3], e: m[4], f: m[5] }
+}
+
+/// Draws page `from` of `other` onto page `num`. Flag bit 0 draws it on top; bit 1 grows the page.
+@export("bpdf_stamp")
+pub fn c_stamp(h: u64, num: u32, other: u64, from: u32, matrix: [f64], flags: u32) -> i64 {
+    if h == other {
+        return with(h) { mut s => try { s.doc.stamp_own(num, from, mat_of(matrix)?, (flags & 1) != 0, (flags & 2) != 0)?; [] } }
+    }
+    with_two(h, other) { (mut s: Session, o: Session) -> Result<Vec<u8>, bpypdf.Error> => try {
+        s.doc.stamp(num, o.doc, from, mat_of(matrix)?, (flags & 1) != 0, (flags & 2) != 0)?
+        []
+    } }
+}
+
+@export("bpdf_transform")
+pub fn c_transform(h: u64, num: u32, matrix: [f64], flags: u32) -> i64 {
+    with(h) { mut s => try { s.doc.transform(num, mat_of(matrix)?, (flags & 1) != 0)?; [] } }
+}
+
+@export("bpdf_content")
+pub fn c_content(h: u64, num: u32) -> i64 { with(h) { mut s => try { s.doc.need_open()?; s.doc.content(num)? } } }
+
+@export("bpdf_set_content")
+pub fn c_set_content(h: u64, num: u32, data: [u8]) -> i64 {
+    with(h) { mut s => try { s.doc.need_open()?; s.doc.set_content(num, data.to_vec())?; [] } }
+}
+
+// ---- Text ------------------------------------------------------------------------------------
+
+/// The text of a page. Mode 0 is plain, 1 keeps the layout.
+@export("bpdf_text")
+pub fn c_text(h: u64, num: u32, mode: u32) -> i64 {
+    with(h) { mut s => try { s.doc.need_open()?; bytes_of(s.doc.text(num, mut s.fonts, mode == 1)?) } }
+}
+
+@export("bpdf_words")
+pub fn c_words(h: u64, num: u32) -> i64 {
+    with(h) { mut s => try { s.doc.need_open()?; bytes_of(std.json.encode(s.doc.page_words(num, mut s.fonts)?)) } }
+}
+
+/// Searches pages `from..to` and returns at most `limit` hits. Flag bit 0 respects case.
+@export("bpdf_search")
+pub fn c_search(h: u64, query: [u8], from: u64, to: u64, limit: u64, flags: u32) -> i64 {
+    with(h) { mut s => try { bytes_of(std.json.encode(s.doc.search(text(query), from, to, limit, (flags & 1) != 0, mut s.fonts)?)) } }
+}
+
+// ---- Document information --------------------------------------------------------------------
+
+@export("bpdf_outline")
+pub fn c_outline(h: u64) -> i64 { with(h) { mut s => try { s.doc.need_open()?; bytes_of(std.json.encode(s.doc.outline())) } } }
+
+/// Adds a bookmark that leads to `dest` (PDF syntax or empty) or to `uri`. Returns its number.
+@export("bpdf_add_outline")
+pub fn c_add_outline(h: u64, parent: u32, title: [u8], dest: [u8], uri: [u8], color: [f64], flags: u32) -> i64 {
+    with(h) { mut s => try {
+        s.doc.need_open()?
+        let to: bpypdf.Obj = if dest.is_empty() { .Null } else { bpypdf.parse_value(dest)? }
+        let c: [f64; 3] = [0.0; 3]
+        for i in 0..std.num.min(color.len(), 3) { c[i] = color[i] }
+        let made = s.doc.add_mark(parent, bpypdf.text_bytes(text(title)), move to, text(uri), c, (flags & 3).to_i64(), (flags & 4) != 0)?
+        bytes_of("$made")
+    } }
+}
+
+@export("bpdf_dests")
+pub fn c_dests(h: u64) -> i64 { with(h) { mut s => try { s.doc.need_open()?; bytes_of(std.json.encode(s.doc.named_dests())) } } }
+
+@export("bpdf_add_dest")
+pub fn c_add_dest(h: u64, name: [u8], dest: [u8]) -> i64 {
+    with(h) { mut s => try { s.doc.need_open()?; s.doc.add_named_dest(text(name), bpypdf.parse_value(dest)?)?; [] } }
+}
+
+@export("bpdf_labels")
+pub fn c_labels(h: u64) -> i64 { with(h) { mut s => try { s.doc.need_open()?; bytes_of(std.json.encode(s.doc.page_labels())) } } }
+
+@export("bpdf_attachments")
+pub fn c_attachments(h: u64) -> i64 { with(h) { mut s => try { s.doc.need_open()?; bytes_of(std.json.encode(s.doc.attachments())) } } }
+
+@export("bpdf_attach")
+pub fn c_attach(h: u64, name: [u8], data: [u8], mime: [u8], description: [u8]) -> i64 {
+    with(h) { mut s => try { s.doc.need_open()?; bytes_of("${s.doc.attach(text(name), data, text(mime), text(description))?}") } }
 }

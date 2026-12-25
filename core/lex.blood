@@ -315,9 +315,15 @@ priv fn read_name(src: [u8], mut p: u64) -> str {
 }
 
 priv fn read_literal(src: [u8], mut p: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    push_literal(src, mut p, mut out)
+    out
+}
+
+/// Appends the bytes of a `(..)` string that starts at `p`.
+pub fn push_literal(src: [u8], mut p: u64, mut out: Vec<u8>) {
     let n = src.len()
     p += 1
-    let out: Vec<u8> = []
     let depth: u64 = 1
     while p < n {
         let b = src[p]
@@ -360,13 +366,18 @@ priv fn read_literal(src: [u8], mut p: u64) -> Vec<u8> {
             else { out.push(e) }
         }
     }
-    out
 }
 
 priv fn read_hex(src: [u8], mut p: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    push_hex_string(src, mut p, mut out)
+    out
+}
+
+/// Appends the bytes of a `<..>` string that starts at `p`.
+pub fn push_hex_string(src: [u8], mut p: u64, mut out: Vec<u8>) {
     let n = src.len()
     p += 1
-    let out: Vec<u8> = []
     let high: u8 = 255
     while p < n {
         let b = src[p]
@@ -382,7 +393,6 @@ priv fn read_hex(src: [u8], mut p: u64) -> Vec<u8> {
         }
     }
     if high < 16 { out.push(high << 4) }
-    out
 }
 
 /// Parses exactly one value, for values that arrive from the API as PDF syntax.
@@ -395,4 +405,24 @@ pub fn parse_value(src: [u8]) -> Obj fails { Error } {
         }
         _ => fail .Argument("not a PDF value")
     }
+}
+
+/// Where an inline image ends, given a position after `BI`: the first `EI` between white space,
+/// after the data starts, that is followed by something that reads like content.
+pub fn skip_inline_image(src: [u8], from: u64) -> u64 {
+    let n = src.len()
+    let p = from
+    // Past the dictionary, to the white space after ID.
+    while p + 1 < n && !(src[p] == 'I' && src[p + 1] == 'D' && (p + 2 >= n || is_space(src[p + 2])) && p > 0 && !is_regular(src[p - 1])) { p += 1 }
+    p = std.num.min(p + 3, n)
+    while p < n {
+        let hit = std.bytes.find(src, p, n, b"EI")
+        if hit >= n { return n }
+        p = hit + 2
+        if hit > 0 && !is_space(src[hit - 1]) || p < n && !is_space(src[p]) { continue }
+        let ok = true
+        for i in p..std.num.min(p + 12, n) { if src[i] > 126 || src[i] < 32 && !is_space(src[i]) || src[i] == 0 { ok = false; break } }
+        if ok { return p }
+    }
+    n
 }

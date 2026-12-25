@@ -432,6 +432,9 @@ pub fn Entropy.new(seed: [u8]) -> Entropy requires seed.len() >= 32 {
     Entropy { seed: std.crypto.sha256(seed), count: 0 }
 }
 
+/// A placeholder for documents that are not encrypted.
+pub fn Entropy.none() -> Entropy { Entropy { seed: [0; 32], count: 0 } }
+
 pub fn Entropy.next(mut e: Entropy) -> [u8; 32] {
     let h = std.crypto.Sha256.new()
     h.update(e.seed)
@@ -474,7 +477,7 @@ pub fn Handler.create(user: [u8], owner: [u8], bits: u64, p: i64, id: [u8], mut 
     h.o.push_bytes(salts[16..32])
     Aes.new(hash_r6(6, opw, salts[24..32], h.u)).cbc_encrypt(zero, key, mut h.oe)
     let perms: Vec<u8> = []
-    perms.push_u32_le(p.to_u32())
+    perms.push_u32_le((p & 0xffff_ffff).to_u32())
     perms.push_u32_le(0xffff_ffff)
     perms.push_bytes(b"Tadb")
     perms.push_bytes(rnd.next()[..4])

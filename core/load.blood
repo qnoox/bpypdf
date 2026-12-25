@@ -281,7 +281,7 @@ priv fn Doc.load_all(mut d: Doc) fails { Error } {
     if d.rebuilt { d.unpack_everything()? }
     d.waiting.clear()
     if d.root().is_none() || !d.has_pages() { d.find_catalog() }
-    d.list_pages()
+    d.list_pages()?
 }
 
 /// Stores a parsed object, decrypting its strings and marking its data as encrypted.

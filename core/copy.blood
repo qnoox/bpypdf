@@ -1,0 +1,363 @@
+/// Copying pages and whole documents into another document.
+namespace bpypdf
+
+/// What was already copied from one source document, so shared fonts and images are copied once.
+priv struct Import {
+    id: u64
+    edits: u64
+    /// Object number there to object number here. Zero means it was not copied yet.
+    map: Vec<u32>
+    is_page: Vec<bool>
+    /// Named destinations there. Links are pointed straight at their page, so names cannot clash.
+    names: Map<Vec<u8>, Obj>
+    /// Pages already copied as a form XObject, for stamping.
+    forms: Map<u32, u32>
+    queue: Vec<u32>
+}
+
+/// Takes the record for `src` out of the document; [`Doc.end_import`] puts it back.
+priv fn Doc.start_import(mut d: Doc, src: Doc) -> Import fails { Error } {
+    src.need_open()?
+    if d.imports.find_index({ m => m.id == src.id && m.edits == src.edits && src.id != 0 }) is .Some(i) {
+        let im = d.imports.swap_remove(i) ?? fail .Argument("copy record lost")
+        // The source may have gained objects without any old one changing.
+        while im.map.len() < src.index.len() { im.map.push(0); im.is_page.push(false) }
+        for p in src.pages { im.is_page[p.to_u64()] = true }
+        return im
+    }
+    d.imports.retain { m => m.id != src.id }
+    let is_page: Vec<bool> = Vec.filled(src.index.len(), false)
+    for p in src.pages { is_page[p.to_u64()] = true }
+    Import {
+        id: src.id, edits: src.edits, map: Vec.filled(src.index.len(), 0u32), is_page, names: src.dest_names(),
+        forms: Map.new(), queue: [],
+    }
+}
+
+/// Copies everything that is still referenced but missing, then stores the record.
+priv fn Doc.end_import(mut d: Doc, src: Doc, move im: Import) fails { Error } {
+    let m = move im
+    while m.queue.try_pop() is .Some(num) {
+        let o = src.at(num)
+        // The other document's catalog and page tree must not come along.
+        if o is .Dict(x) && (is_named(x, "Type", "Pages") || is_named(x, "Type", "Catalog")) { continue }
+        let new = m.map[num.to_u64()]
+        let copy = d.carry(src, mut m, o)?
+        d.put(new, move copy)?
+    }
+    if d.imports.len() >= 64 { let _ = d.imports.try_remove(0) }
+    d.imports.push(move m)
+}
+
+/// The number here for object `num` there, queueing it for copying when it is new.
+priv fn Doc.fetch(mut d: Doc, mut im: Import, num: u32) -> u32 fails { Error } {
+    let n = num.to_u64()
+    if n >= im.map.len() { return 0 }
+    if im.map[n] != 0 { return im.map[n] }
+    let new = d.add(.Null)?
+    im.map[n] = new
+    // A page that is only linked to stays null until it is added itself.
+    if !im.is_page[n] { im.queue.push(num) }
+    new
+}
+
+/// A copy of a value with its references translated.
+priv fn Doc.carry(mut d: Doc, src: Doc, mut im: Import, o: Obj) -> Obj fails { Error } {
+    match o {
+        .Ref { num, .. } => {
+            let new = d.fetch(mut im, num)?
+            if new == 0 { Obj.Null } else { Obj.Ref { num: new, gen: 0 } }
+        }
+        .Array(xs) => {
+            let out: Vec<Obj> = Vec.with_capacity(xs.len())
+            for x in xs { out.push(d.carry(src, mut im, x)?) }
+            .Array(out)
+        }
+        .Dict(x) => .Dict(d.carry_dict(src, mut im, x)?)
+        .Stream(s) => {
+            let dict = d.carry_dict(src, mut im, s.dict)?
+            .Stream(Stream { dict: move dict, data: .Owned(src.raw(s)) })
+        }
+        _ => o.clone()
+    }
+}
+
+priv fn Doc.carry_dict(mut d: Doc, src: Doc, mut im: Import, x: Dict) -> Dict fails { Error } {
+    let out = Dict { items: Vec.with_capacity(x.items.len()) }
+    let goto = is_named(x, "S", "GoTo")
+    let link = is_named(x, "Subtype", "Link")
+    for e in x.items {
+        if goto && e.key == "D" || link && e.key == "Dest" {
+            let v = src.resolve(e.val)
+            if v is .Str(_) | .Name(_) {
+                let to = src.explicit_dest(im.names, v) ?? .Null
+                out.items.push(Entry { key: e.key.clone(), val: d.carry(src, mut im, to)? })
+                continue
+            }
+        }
+        out.items.push(Entry { key: e.key.clone(), val: d.carry(src, mut im, e.val)? })
+    }
+    out
+}
+
+/// Copies pages in the given order and inserts them at `at`. Returns their object numbers.
+pub fn Doc.import_pages(mut d: Doc, src: Doc, list: [u64], at: u64) -> Vec<u32> fails { Error } {
+    for i in list { let _ = src.page(i)? }
+    let im = d.start_import(src)?
+    let made: Vec<u32> = []
+    // Numbers first, so links between the pages find each other.
+    for i in list {
+        let p = src.pages[i].to_u64()
+        let new = im.map[p]
+        if new == 0 || made.contains(new) || !(d.at(new) is .Null) {
+            if new != 0 { src.forget_annots(p.to_u32(), mut im) }
+            new = d.add(.Null)?
+            im.map[p] = new
+        }
+        made.push(new)
+    }
+    for k in 0..list.len() {
+        let y = Dict.new()
+        for e in src.page_dict(src.pages[list[k]])?.items {
+            // These point into structures of the old document that are not copied.
+            if e.key == "Parent" || e.key == "StructParents" || e.key == "B" { continue }
+            y.set(e.key, d.carry(src, mut im, e.val)?)
+        }
+        y.set("Type", .Name("Page"))
+        d.put(made[k], .Dict(move y))?
+    }
+    d.end_import(src, move im)?
+    d.insert_pages(at, made)
+    d.adopt_fields(src, made)?
+    made
+}
+
+/// A page that is added twice gets its own annotations, so its links belong to the second copy.
+priv fn Doc.forget_annots(d: Doc, page: u32, mut im: Import) {
+    let .Some(x) = as_dict(d.at(page)) else { return }
+    if ref_of(x, "Annots") is .Some(n) && n.to_u64() < im.map.len() { im.map[n.to_u64()] = 0 }
+    if d.get(x, "Annots") is .Array(xs) {
+        for a in xs { if a is .Ref { num, .. } && num.to_u64() < im.map.len() { im.map[num.to_u64()] = 0 } }
+    }
+}
+
+/// Copies the pages of `src` with its bookmarks. `title` wraps those in a bookmark of their own.
+pub fn Doc.append(mut d: Doc, src: Doc, list: [u64], at: u64, title: Option<str>, outline: bool) -> Vec<u32> fails { Error } {
+    let made = d.import_pages(src, list, at)?
+    let top: u32 = 0
+    if title is .Some(t) {
+        let dest: Obj = if made.len() > 0 { fit_dest(made[0]) } else { .Null }
+        top = d.add_mark(0, text_bytes(t), move dest, "", [0.0; 3], 0, true)?
+    }
+    if outline { d.import_marks(src, list, made, top)? }
+    made
+}
+
+pub fn fit_dest(page: u32) -> Obj { .Array([Obj.Ref { num: page, gen: 0 }, .Name("Fit")]) }
+
+/// Copies bookmarks that lead to a copied page, and the ones above them.
+priv fn Doc.import_marks(mut d: Doc, src: Doc, list: [u64], made: [u32], top: u32) fails { Error } {
+    let marks = src.marks()
+    let to: Map<u32, u32> = Map.new()
+    for k in 0..list.len() { to.insert(src.pages[list[k]], made[k]) }
+    let keep: Vec<bool> = Vec.filled(marks.len(), false)
+    // Backwards: a parent is kept when a child was.
+    let needed: Vec<bool> = Vec.filled(MAX_DEPTH + 2, false)
+    for j in 0..marks.len() {
+        let i = marks.len() - 1 - j
+        let l = marks[i].level
+        let hit = marks[i].dest is .Array(xs) && xs.len() > 0 && xs[0] is .Ref { num, .. } && to.contains(num)
+        if hit || needed[l + 1] { keep[i] = true }
+        needed[l + 1] = false
+        if keep[i] { needed[l] = true }
+    }
+    let parents: Vec<u32> = [top]
+    for i in 0..marks.len() {
+        if !keep[i] { continue }
+        let m = marks[i].clone()
+        parents.truncate(m.level + 1)
+        let dest: Obj = .Null
+        if m.dest is .Array(xs) && xs.len() > 0 && xs[0] is .Ref { num, .. } && to.lookup(num) is .Some(n) {
+            let ys: Vec<Obj> = [Obj.Ref { num: n, gen: 0 }]
+            for k in 1..xs.len() { let v = src.resolve(xs[k]); if v is .Name(_) | .Int(_) | .Real(_) | .Null { ys.push(v.to_owned()) } }
+            dest = .Array(move ys)
+        }
+        let up = parents[parents.len() - 1]
+        parents.push(d.add_mark(up, m.title, move dest, m.uri, m.color, m.flags, m.open)?)
+    }
+}
+
+// ---- Form fields that come with copied pages -------------------------------------------------
+
+/// Lists the fields of newly copied pages in the document's form, under names that do not clash.
+priv fn Doc.adopt_fields(mut d: Doc, src: Doc, pages: [u32]) fails { Error } {
+    let tops: Vec<u32> = []
+    let seen: Set<u32> = Set.new()
+    for p in pages {
+        let .Some(page) = as_dict(d.at(p)) else { continue }
+        let .Array(xs) = d.get(page, "Annots") else { continue }
+        for a in xs {
+            let .Ref { num, .. } = a else { continue }
+            let .Some(x) = as_dict(d.at(num)) else { continue }
+            if !is_named(x, "Subtype", "Widget") { continue }
+            let up = num
+            for _ in 0..MAX_DEPTH {
+                let .Some(y) = as_dict(d.at(up)) else { break }
+                up = ref_of(y, "Parent") ?? break
+            }
+            if seen.insert(up) { tops.push(up) }
+        }
+    }
+    if tops.is_empty() { return }
+    let form = d.child(d.root_num()?, "AcroForm", Dict.new())?
+    let fields: Vec<Obj> = []
+    let names: Set<str> = Set.new()
+    if as_dict(d.at(form)) is .Some(f) && d.get(f, "Fields") is .Array(xs) {
+        fields = xs.clone()
+        for o in xs {
+            if o is .Ref { num, .. } { let _ = seen.insert(num) }
+            if as_dict(d.resolve(o)) is .Some(x) { let _ = names.insert(d.get_text(x, "T")) }
+        }
+    }
+    for t in tops {
+        let known = false
+        for o in fields { if o is .Ref { num, .. } && num == t { known = true; break } }
+        if known { continue }
+        let name = if as_dict(d.at(t)) is .Some(x) { d.get_text(x, "T") } else { "" }
+        if names.contains(name) {
+            let n: u64 = 2
+            while names.contains("${name}_$n") { n += 1 }
+            name = "${name}_$n"
+            let _ = d.set_key(t, "T", text_obj(name))
+        }
+        let _ = names.insert(name)
+        fields.push(Obj.Ref { num: t, gen: 0 })
+    }
+    let _ = d.set_key(form, "Fields", .Array(move fields))
+    d.adopt_form_defaults(src, form)?
+}
+
+/// Default appearance and default fonts, where this document does not have them yet.
+priv fn Doc.adopt_form_defaults(mut d: Doc, src: Doc, form: u32) fails { Error } {
+    let .Some(root) = src.root() else { return }
+    let .Some(theirs) = src.get_dict(root, "AcroForm") else { return }
+    let ours = if as_dict(d.at(form)) is .Some(f) { f.to_owned() } else { return }
+    for key in ["DA", "Q", "NeedAppearances"] {
+        if !ours.has(key) && theirs.get(key) is .Some(v) { let _ = d.set_key(form, key, src.resolve(v).to_owned()) }
+    }
+    let .Some(dr) = src.get_dict(theirs, "DR") else { return }
+    let .Some(fonts) = src.get_dict(dr, "Font") else { return }
+    let mine = if d.get_dict(ours, "DR") is .Some(x) { x.to_owned() } else { Dict.new() }
+    let list = if d.get_dict(mine, "Font") is .Some(x) { x.to_owned() } else { Dict.new() }
+    let missing = false
+    for e in fonts.items { if !list.has(e.key) { missing = true } }
+    if !missing { return }
+    let im = d.start_import(src)?
+    for e in fonts.items { if !list.has(e.key) { list.set(e.key, d.carry(src, mut im, e.val)?) } }
+    d.end_import(src, move im)?
+    mine.set("Font", .Dict(move list))
+    let _ = d.set_key(form, "DR", .Dict(move mine))
+}
+
+// ---- Stamping --------------------------------------------------------------------------------
+
+/// A page as a form XObject: its content, clipped to its crop box, with its own resources.
+priv fn Doc.page_form(d: Doc, page: u32) -> Stream fails { Error } {
+    let x = d.page_dict(page)?
+    let form = Dict.new()
+    form.set("Type", .Name("XObject"))
+    form.set("Subtype", .Name("Form"))
+    form.set("BBox", d.page_box(page, "CropBox").obj())
+    form.set("Resources", if x.get("Resources") is .Some(r) { r.to_owned() } else { .Dict(Dict.new()) })
+    if x.get("Group") is .Some(g) { form.set("Group", g.to_owned()) }
+    let data = d.content(page)?
+    if data.len() > 128 {
+        form.set("Filter", .Name("FlateDecode"))
+        return Stream { dict: form, data: .Owned(deflate(data, 6)) }
+    }
+    Stream { dict: form, data: .Owned(move data) }
+}
+
+/// Draws a page of `src` onto page `num`. Stamping one page many times stores it once.
+pub fn Doc.stamp(mut d: Doc, num: u32, src: Doc, from: u32, m: Mat, over: bool, expand: bool) fails { Error } {
+    let im = d.start_import(src)?
+    let made = im.forms.lookup(from) ?? 0
+    if made == 0 {
+        let form: Obj = .Stream(src.page_form(from)?)
+        let here = d.carry(src, mut im, form)?
+        made = d.add(move here)?
+        im.forms.insert(from, made)
+    }
+    let annots: Vec<Obj> = []
+    if src.get(src.page_dict(from)?, "Annots") is .Array(xs) {
+        for a in xs { if as_dict(src.resolve(a)) is .Some(x) { annots.push(.Dict(d.carry_dict(src, mut im, x)?)) } }
+    }
+    d.end_import(src, move im)?
+    d.place(num, made, src.page_box(from, "MediaBox"), m, over, expand)?
+    d.place_annots(num, move annots, m)?
+}
+
+/// Draws another page of the same document onto page `num`.
+pub fn Doc.stamp_own(mut d: Doc, num: u32, from: u32, m: Mat, over: bool, expand: bool) fails { Error } {
+    let form = d.page_form(from)?
+    let made = d.add(.Stream(move form))?
+    let annots: Vec<Obj> = []
+    if d.get(d.page_dict(from)?, "Annots") is .Array(xs) {
+        for a in xs { if as_dict(d.resolve(a)) is .Some(x) { annots.push(.Dict(x.to_owned())) } }
+    }
+    d.place(num, made, d.page_box(from, "MediaBox"), m, over, expand)?
+    d.place_annots(num, move annots, m)?
+}
+
+priv fn Doc.place(mut d: Doc, num: u32, form: u32, size: Rect, m: Mat, over: bool, expand: bool) fails { Error } {
+    let name = d.add_resource(num, "XObject", "Bp", form)?
+    let draw = std.bytes.Bytes.new()
+    draw.push_str("q ")
+    for v in [m.a, m.b, m.c, m.d, m.e, m.f] { write_real(mut draw, v); draw.push_byte(' ') }
+    draw.push_str("cm /$name Do Q\n")
+    if over { d.wrap_content(num, [], draw.view_of())? } else { d.wrap_content(num, draw.view_of(), [])? }
+    if expand {
+        let all = d.page_box(num, "MediaBox").union(size.under(m))
+        let _ = d.set_key(num, "MediaBox", all.obj())
+        let _ = d.drop_key(num, "CropBox")
+    }
+}
+
+/// Adds copied annotations to a page, moved along with the stamp. Form fields are left out.
+priv fn Doc.place_annots(mut d: Doc, num: u32, move annots: Vec<Obj>, m: Mat) fails { Error } {
+    let list = if d.get(d.page_dict(num)?, "Annots") is .Array(xs) { xs.clone() } else { [] }
+    let before = list.len()
+    for a in move annots {
+        let .Dict(x) = move a else { continue }
+        let y = move x
+        if is_named(y, "Subtype", "Widget") || is_named(y, "Subtype", "Popup") { continue }
+        if y.get("Rect") is .Some(r) && d.read_rect(r) is .Some(at) { y.set("Rect", at.under(m).obj()) }
+        for key in ["QuadPoints", "P", "Parent", "Popup"] { let _ = y.remove(key) }
+        y.set("P", Obj.Ref { num, gen: 0 })
+        list.push(Obj.Ref { num: d.add(.Dict(move y))?, gen: 0 })
+    }
+    if list.len() > before { let _ = d.set_key(num, "Annots", .Array(move list)) }
+}
+
+/// Applies a matrix to the page's content, and to its annotations.
+pub fn Doc.transform(mut d: Doc, num: u32, m: Mat, expand: bool) fails { Error } {
+    let head = std.bytes.Bytes.new()
+    head.push_str("q ")
+    for v in [m.a, m.b, m.c, m.d, m.e, m.f] { write_real(mut head, v); head.push_byte(' ') }
+    head.push_str("cm\n")
+    d.wrap_content(num, head.view_of(), b"Q\n")?
+    if expand {
+        let b = d.page_box(num, "MediaBox").under(m)
+        let _ = d.set_key(num, "MediaBox", b.obj())
+        let _ = d.drop_key(num, "CropBox")
+    }
+}
+
+/// Copies one object with everything it refers to and returns its number here.
+pub fn Doc.import_object(mut d: Doc, src: Doc, num: u32) -> u32 fails { Error } {
+    let im = d.start_import(src)?
+    let new = d.fetch(mut im, num)?
+    d.end_import(src, move im)?
+    if new == 0 { fail .Argument("no object $num") }
+    new
+}

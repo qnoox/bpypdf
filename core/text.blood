@@ -1,0 +1,389 @@
+/// Text extraction: runs a page's content stream and records every character with its position.
+///
+/// Positions are in the page's own units with the origin at the bottom left, before `/Rotate`.
+namespace bpypdf
+
+/// Characters recorded for one page.
+priv const MAX_GLYPHS: u64 = 2_000_000
+/// Decoded content read for one page, repeated form XObjects included.
+priv const MAX_CONTENT: u64 = 536_870_912
+
+@derive(Copy)
+pub struct Glyph {
+    /// A scalar, `POOL` plus an index into `PageText.pool`, or zero for no text.
+    pub ch: u32
+    pub font: u32
+    /// Start and end on the baseline.
+    pub x: f64, pub y: f64, pub ex: f64, pub ey: f64
+    /// Direction of the text, one unit long.
+    pub ux: f32, pub uy: f32
+    /// Font size as it appears on the page, and what follows from it.
+    pub size: f32, pub up: f32, pub down: f32, pub space: f32
+    /// Extra character spacing after this glyph, which is not a gap.
+    pub pad: f32
+}
+
+pub struct PageText { pub glyphs: Vec<Glyph>, pub pool: Vec<str> }
+
+/// Fonts already read. It belongs to one document and forgets everything once that changes.
+pub struct FontCache { priv edits: u64, priv map: Map<u32, u32>, pub fonts: Vec<Font> }
+
+pub fn FontCache.new() -> FontCache { FontCache { edits: 0, map: Map.new(), fonts: [] } }
+
+@derive(Copy)
+priv struct State {
+    ctm: Mat, size: f64, spacing: f64, word: f64, stretch: f64, leading: f64, rise: f64
+    /// Index into the font cache plus one.
+    font: u32
+}
+
+priv struct Reader {
+    out: PageText
+    gs: State
+    stack: Vec<State>
+    tm: Mat
+    line: Mat
+    ops: u64
+    bytes: u64
+    /// Form XObjects being drawn, to stop one that draws itself.
+    active: Vec<u32>
+    /// Open marked content: where it began and its `/ActualText`.
+    marks: Vec<(u64, Option<str>)>
+}
+
+/// A stretch of string bytes in a `TJ` array and the shift after it.
+@derive(Copy)
+priv struct Part { end: u64, shift: f64 }
+
+/// Every character on page `num`, in the order it is drawn.
+pub fn Doc.page_text(d: Doc, num: u32, mut cache: FontCache) -> PageText fails { Error } {
+    if cache.edits != d.edits {
+        cache.map.clear()
+        cache.fonts.clear()
+        cache.edits = d.edits
+    }
+    let gs = State { ctm: Mat.id(), size: 0.0, spacing: 0.0, word: 0.0, stretch: 1.0, leading: 0.0, rise: 0.0, font: 0 }
+    let t = Reader {
+        out: PageText { glyphs: [], pool: [] }, gs, stack: [], tm: Mat.id(), line: Mat.id(), ops: 0, bytes: 0, active: [], marks: [],
+    }
+    let page = d.page_dict(num)?
+    let src = d.content(num)?
+    if d.get_dict(page, "Resources") is .Some(res) { d.run(mut t, mut cache, src, res, 0)? }
+    else { d.run(mut t, mut cache, src, Dict.new(), 0)? }
+    let Reader { out, .. } = move t
+    out
+}
+
+@inline
+priv fn arg(nums: [f64], count: u64, back: u64) -> f64 { if back > count { 0.0 } else { nums[(count - back) & 7] } }
+
+priv fn Doc.run(d: Doc, mut t: Reader, mut cache: FontCache, src: [u8], res: Dict, depth: u64) fails { Error } {
+    let n = src.len()
+    t.bytes += n
+    if t.bytes > MAX_CONTENT { fail .Limit("the page content is larger than the limit") }
+    let floor = t.stack.len()
+    let nums: [f64; 8] = [0.0; 8]
+    let count: u64 = 0
+    let name: (u64, u64) = (0, 0)
+    let text: Vec<u8> = []
+    let parts: Vec<Part> = []
+    let actual: Option<str> = .None
+    let fonts: Map<str, u32> = Map.new()
+    let p: u64 = 0
+    while p < n {
+        let b = src[p]
+        if is_space(b) { p += 1; continue }
+        if is_digit(b) || b == '-' || b == '.' || b == '+' {
+            nums[count & 7] = read_f64(src, mut p)
+            count += 1
+            continue
+        }
+        if b == '/' {
+            p += 1
+            let from = p
+            while p < n && is_regular(src[p]) { p += 1 }
+            name = (from - 1, p)
+            continue
+        }
+        if b == '(' { text.clear(); parts.clear(); push_literal(src, mut p, mut text); continue }
+        if b == '<' && !(p + 1 < n && src[p + 1] == '<') { text.clear(); parts.clear(); push_hex_string(src, mut p, mut text); continue }
+        if b == '[' { p += 1; text.clear(); parts.clear(); read_parts(src, mut p, mut text, mut parts); continue }
+        if b == '<' {
+            if move next_token(src, mut p, 0, false)? is .Value(.Dict(x)) {
+                if d.get(x, "ActualText") is .Str(s) { actual = .Some(text_of(s)) }
+            }
+            continue
+        }
+        if b == '%' { p = skip_space(src, p); continue }
+        if !is_regular(b) { p += 1; continue }
+        // An operator, packed into a number so one match can find it.
+        let op: u32 = 0
+        let from = p
+        while p < n && is_regular(src[p]) { op = (op & 0xffff) << 8 | src[p].to_u32(); p += 1 }
+        if p - from > 3 { count = 0; continue }
+        t.ops += 1
+        if t.ops > MAX_PAGE_OPS { fail .Limit("the page has too many drawing operators") }
+        match op {
+            // Tj
+            0x546a => { t.show(cache, text)? }
+            // TJ
+            0x544a => { t.show_parts(cache, text, parts)? }
+            // Tf
+            0x5466 => {
+                if name.1 > name.0 {
+                    let at = name.0
+                    t.gs.font = d.find_font(mut t, mut cache, mut fonts, res, read_name(src, mut at))?
+                }
+                t.gs.size = arg(nums, count, 1)
+            }
+            // Td
+            0x5464 => t.move_line(arg(nums, count, 2), arg(nums, count, 1))
+            // TD
+            0x5444 => { t.gs.leading = 0.0 - arg(nums, count, 1); t.move_line(arg(nums, count, 2), arg(nums, count, 1)) }
+            // Tm
+            0x546d => {
+                t.line = Mat {
+                    a: arg(nums, count, 6), b: arg(nums, count, 5), c: arg(nums, count, 4),
+                    d: arg(nums, count, 3), e: arg(nums, count, 2), f: arg(nums, count, 1),
+                }
+                t.tm = t.line
+            }
+            // T*
+            0x542a => t.move_line(0.0, 0.0 - t.gs.leading)
+            // Tc, Tw, Tz, TL, Ts
+            0x5463 => t.gs.spacing = arg(nums, count, 1)
+            0x5477 => t.gs.word = arg(nums, count, 1)
+            0x547a => t.gs.stretch = arg(nums, count, 1) / 100.0
+            0x544c => t.gs.leading = arg(nums, count, 1)
+            0x5473 => t.gs.rise = arg(nums, count, 1)
+            // '
+            0x27 => { t.move_line(0.0, 0.0 - t.gs.leading); t.show(cache, text)? }
+            // "
+            0x22 => {
+                t.gs.word = arg(nums, count, 2)
+                t.gs.spacing = arg(nums, count, 1)
+                t.move_line(0.0, 0.0 - t.gs.leading)
+                t.show(cache, text)?
+            }
+            // BT
+            0x4254 => { t.tm = Mat.id(); t.line = Mat.id() }
+            // q, Q
+            0x71 => if t.stack.len() < 100_000 { t.stack.push(t.gs) }
+            0x51 => if t.stack.len() > floor { t.gs = t.stack.try_pop() ?? t.gs }
+            // cm
+            0x636d => {
+                let m = Mat {
+                    a: arg(nums, count, 6), b: arg(nums, count, 5), c: arg(nums, count, 4),
+                    d: arg(nums, count, 3), e: arg(nums, count, 2), f: arg(nums, count, 1),
+                }
+                t.gs.ctm = m.then(t.gs.ctm)
+            }
+            // Do
+            0x446f => {
+                if name.1 > name.0 && depth < 24 {
+                    let at = name.0
+                    d.draw_form(mut t, mut cache, res, read_name(src, mut at), depth)?
+                }
+            }
+            // gs
+            0x6773 => {
+                let at = name.0
+                if name.1 > name.0 && d.get_dict(res, "ExtGState") is .Some(all) && d.get_dict(all, read_name(src, mut at)) is .Some(g) {
+                    if d.get(g, "Font") is .Array(xs) && xs.len() == 2 && xs[0] is .Ref { num, .. } {
+                        t.gs.font = d.load_font(mut t, mut cache, num)?
+                        t.gs.size = as_num(d.resolve(xs[1])) ?? 0.0
+                    }
+                }
+            }
+            // BMC, BDC, EMC
+            0x424d43 | 0x424443 => {
+                if op == 0x424443 && actual.is_none() && name.1 > name.0 { actual = d.shared_actual_text(res, src, name.0) }
+                if t.marks.len() < 100_000 { t.marks.push((t.out.glyphs.len(), actual.take())) }
+            }
+            0x454d43 => if t.marks.try_pop() is .Some(m) { if m.1 is .Some(s) { t.replace_text(m.0, s) } }
+            // BI
+            0x4249 => p = skip_inline_image(src, p)
+            _ => {}
+        }
+        count = 0
+        name = (0, 0)
+        if actual.is_some() { actual = .None }
+    }
+    t.stack.truncate(floor)
+}
+
+/// Reads a number as f64. Always moves forward.
+@inline
+priv fn read_f64(src: [u8], mut p: u64) -> f64 {
+    match read_number(src, mut p) { .Int(i) => i.to_f64(), .Real(r) => r, _ => 0.0 }
+}
+
+priv fn read_parts(src: [u8], mut p: u64, mut text: Vec<u8>, mut parts: Vec<Part>) {
+    let n = src.len()
+    while p < n {
+        let b = src[p]
+        if b == ']' { p += 1; break }
+        if b == '(' { push_literal(src, mut p, mut text) }
+        else if b == '<' { push_hex_string(src, mut p, mut text) }
+        else if is_digit(b) || b == '-' || b == '.' || b == '+' { let v = read_f64(src, mut p); parts.push(Part { end: text.len(), shift: v }) }
+        else if is_regular(b) && (b == 'E' || b == 'T') { break }
+        else { p += 1 }
+    }
+    parts.push(Part { end: text.len(), shift: 0.0 })
+}
+
+priv fn Doc.shared_actual_text(d: Doc, res: Dict, src: [u8], name: u64) -> Option<str> {
+    let at = name
+    let .Some(props) = d.get_dict(res, "Properties") else { return .None }
+    let .Some(x) = d.get_dict(props, read_name(src, mut at)) else { return .None }
+    if d.get(x, "ActualText") is .Str(s) { .Some(text_of(s)) } else { .None }
+}
+
+/// The cache index plus one for a font resource; zero when there is none.
+priv fn Doc.find_font(d: Doc, mut t: Reader, mut cache: FontCache, mut known: Map<str, u32>, res: Dict, name: str) -> u32 fails { Error } {
+    if known.lookup_str(name) is .Some(i) { return i }
+    let .Some(all) = d.get_dict(res, "Font") else { return 0 }
+    let .Some(o) = all.get(name) else { return 0 }
+    let at: u32 = 0
+    match o {
+        .Ref { num, .. } => at = d.load_font(mut t, mut cache, num)?
+        .Dict(x) => {
+            t.ops += 1000
+            cache.fonts.push(d.read_font(x)?)
+            at = cache.fonts.len().to_u32()
+        }
+        _ => {}
+    }
+    known.insert(name.clone(), at)
+    at
+}
+
+priv fn Doc.load_font(d: Doc, mut t: Reader, mut cache: FontCache, num: u32) -> u32 fails { Error } {
+    if cache.map.lookup(num) is .Some(i) { return i }
+    t.ops += 1000
+    let at: u32 = 0
+    if as_dict(d.at(num)) is .Some(x) {
+        cache.fonts.push(d.read_font(x)?)
+        at = cache.fonts.len().to_u32()
+    }
+    cache.map.insert(num, at)
+    at
+}
+
+priv fn Doc.draw_form(d: Doc, mut t: Reader, mut cache: FontCache, res: Dict, name: str, depth: u64) fails { Error } {
+    let .Some(all) = d.get_dict(res, "XObject") else { return }
+    let num = ref_of(all, name) ?? return
+    let .Stream(s) = d.at(num) else { return }
+    if !is_named(s.dict, "Subtype", "Form") || t.active.contains(num) { return }
+    let src = try { d.decode(s, MAX_STREAM)?.bytes } catch {
+        Error.Limit(m) => fail Error.Limit(m)
+        _ => return
+    }
+    let saved = t.gs
+    let tm = t.tm
+    let line = t.line
+    t.gs.ctm = d.read_mat(d.get(s.dict, "Matrix")).then(t.gs.ctm)
+    t.active.push(num)
+    if d.get_dict(s.dict, "Resources") is .Some(own) { d.run(mut t, mut cache, src, own, depth + 1)? }
+    else { d.run(mut t, mut cache, src, res, depth + 1)? }
+    let _ = t.active.try_pop()
+    t.gs = saved
+    t.tm = tm
+    t.line = line
+}
+
+priv fn Reader.move_line(mut t: Reader, x: f64, y: f64) {
+    let m = t.line
+    t.line.e = x * m.a + y * m.c + m.e
+    t.line.f = x * m.b + y * m.d + m.f
+    t.tm = t.line
+}
+
+/// Text shown between a marked content's begin and end is really `s`.
+priv fn Reader.replace_text(mut t: Reader, from: u64, s: str) {
+    let n = t.out.glyphs.len()
+    if from >= n { return }
+    t.out.pool.push(s.clone())
+    t.out.glyphs[from].ch = if s == "" { 0 } else { POOL + (t.out.pool.len() - 1).to_u32() }
+    // One wide glyph stands for the whole replaced run.
+    let last = t.out.glyphs[n - 1]
+    let same = last.ux == t.out.glyphs[from].ux && last.uy == t.out.glyphs[from].uy
+    if same { t.out.glyphs[from].ex = last.ex; t.out.glyphs[from].ey = last.ey; t.out.glyphs.truncate(from + 1) }
+    else { for i in (from + 1)..n { t.out.glyphs[i].ch = 0 } }
+}
+
+priv fn Reader.show_parts(mut t: Reader, cache: FontCache, text: [u8], parts: [Part]) fails { Error } {
+    if parts.is_empty() { t.show(cache, text)?; return }
+    let from: u64 = 0
+    for x in parts {
+        if x.end > from { t.show(cache, text[from..x.end])?; from = x.end }
+        if x.shift != 0.0 {
+            let by = 0.0 - x.shift / 1000.0 * t.gs.size
+            let down = t.gs.font > 0 && cache.fonts[(t.gs.font - 1).to_u64()].vertical
+            if down {
+                t.tm.e += by * t.tm.c
+                t.tm.f += by * t.tm.d
+            } else {
+                t.tm.e += by * t.gs.stretch * t.tm.a
+                t.tm.f += by * t.gs.stretch * t.tm.b
+            }
+        }
+    }
+}
+
+priv fn Reader.show(mut t: Reader, cache: FontCache, s: [u8]) fails { Error } {
+    if t.gs.font == 0 || s.is_empty() { return }
+    if t.out.glyphs.len() + s.len() > MAX_GLYPHS { fail .Limit("the page has too many characters") }
+    t.show_with(cache.fonts[(t.gs.font - 1).to_u64()], s)
+}
+
+priv fn Reader.show_with(mut t: Reader, f: Font, s: [u8]) {
+    let g = t.gs
+    let m = t.tm.then(g.ctm)
+    let height = std.f64.sqrt(m.c * m.c + m.d * m.d) * (if g.size < 0.0 { 0.0 - g.size } else { g.size })
+    // One em along the text, on the page.
+    let ax = m.a * g.size * g.stretch
+    let ay = m.b * g.size * g.stretch
+    let dx = if f.vertical { 0.0 - m.c * g.size } else { ax }
+    let dy = if f.vertical { 0.0 - m.d * g.size } else { ay }
+    let len = std.f64.sqrt(dx * dx + dy * dy)
+    let ux = if len > 0.0 { dx / len } else { 1.0 }
+    let uy = if len > 0.0 { dy / len } else { 0.0 }
+    let x = m.c * g.rise + m.e
+    let y = m.d * g.rise + m.f
+    let per = if g.size != 0.0 { len / (if g.size < 0.0 { 0.0 - g.size } else { g.size }) } else { 0.0 }
+    let base = Glyph {
+        ch: 0, font: g.font - 1, x, y, ex: x, ey: y, ux: ux.to_f32(), uy: uy.to_f32(), size: height.to_f32(),
+        up: (f.ascent * height).to_f32(), down: (f.descent * height).to_f32(), space: (f.space * len).to_f32(), pad: 0.0,
+    }
+    // Distance moved so far, in unscaled text space.
+    let moved = 0.0
+    let i: u64 = 0
+    while i < s.len() {
+        let (code, used) = f.next_code(s, i)
+        i += used
+        let w = if f.vertical { 1.0 } else { f.width(code) }
+        let extra = g.spacing + (if used == 1 && code == 32 { g.word } else { 0.0 })
+        let v = base
+        let em = if g.size != 0.0 { moved / g.size } else { 0.0 }
+        v.x = x + em * dx
+        v.y = y + em * dy
+        v.ex = v.x + w * dx
+        v.ey = v.y + w * dy
+        v.pad = (extra * per).to_f32()
+        v.ch = f.char(code)
+        if v.ch >= POOL {
+            t.out.pool.push(f.text.pool[(v.ch - POOL).to_u64()].clone())
+            v.ch = POOL + (t.out.pool.len() - 1).to_u32()
+        }
+        t.out.glyphs.push(v)
+        moved += w * g.size + extra
+    }
+    if f.vertical {
+        t.tm.e -= moved * t.tm.c
+        t.tm.f -= moved * t.tm.d
+    } else {
+        t.tm.e += moved * g.stretch * t.tm.a
+        t.tm.f += moved * g.stretch * t.tm.b
+    }
+}

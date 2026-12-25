@@ -1,0 +1,63 @@
+/// Matrices and rectangles, in the order and direction PDF uses.
+namespace bpypdf
+
+/// `[a b c d e f]`: x' = a*x + c*y + e, y' = b*x + d*y + f.
+@derive(Copy, Show)
+pub struct Mat { pub a: f64, pub b: f64, pub c: f64, pub d: f64, pub e: f64, pub f: f64 }
+
+@derive(Copy, Show)
+pub struct Rect { pub x0: f64, pub y0: f64, pub x1: f64, pub y1: f64 }
+
+pub fn Mat.id() -> Mat { Mat { a: 1.0, b: 0.0, c: 0.0, d: 1.0, e: 0.0, f: 0.0 } }
+
+/// Applies `m` first, then `n`.
+pub fn Mat.then(m: Mat, n: Mat) -> Mat {
+    Mat {
+        a: m.a * n.a + m.b * n.c, b: m.a * n.b + m.b * n.d,
+        c: m.c * n.a + m.d * n.c, d: m.c * n.b + m.d * n.d,
+        e: m.e * n.a + m.f * n.c + n.e, f: m.e * n.b + m.f * n.d + n.f,
+    }
+}
+
+pub fn Mat.at(m: Mat, x: f64, y: f64) -> (f64, f64) { (m.a * x + m.c * y + m.e, m.b * x + m.d * y + m.f) }
+
+pub fn Rect.new(x0: f64, y0: f64, x1: f64, y1: f64) -> Rect {
+    Rect { x0: std.num.min(x0, x1), y0: std.num.min(y0, y1), x1: std.num.max(x0, x1), y1: std.num.max(y0, y1) }
+}
+
+pub fn Rect.union(a: Rect, b: Rect) -> Rect {
+    Rect { x0: std.num.min(a.x0, b.x0), y0: std.num.min(a.y0, b.y0), x1: std.num.max(a.x1, b.x1), y1: std.num.max(a.y1, b.y1) }
+}
+
+/// The upright rectangle around `r` after the transform.
+pub fn Rect.under(r: Rect, m: Mat) -> Rect {
+    let p = m.at(r.x0, r.y0)
+    let q = m.at(r.x1, r.y1)
+    let s = m.at(r.x0, r.y1)
+    let t = m.at(r.x1, r.y0)
+    Rect.new(p.0, p.1, q.0, q.1).union(Rect.new(s.0, s.1, t.0, t.1))
+}
+
+pub fn Rect.obj(r: Rect) -> Obj { .Array([num_obj(r.x0), num_obj(r.y0), num_obj(r.x1), num_obj(r.y1)]) }
+
+/// A number object, whole when the value is.
+pub fn num_obj(v: f64) -> Obj {
+    if v > -1.0e12 && v < 1.0e12 && v.to_i64().to_f64() == v { .Int(v.to_i64()) } else { .Real(v) }
+}
+
+/// Reads four numbers as a rectangle, in any corner order.
+pub fn Doc.read_rect(d: Doc, o: Obj) -> Option<Rect> {
+    let .Array(xs) = d.resolve(o) else { return .None }
+    if xs.len() < 4 { return .None }
+    .Some(Rect.new(as_num(d.resolve(xs[0])) ?? return .None, as_num(d.resolve(xs[1])) ?? return .None,
+        as_num(d.resolve(xs[2])) ?? return .None, as_num(d.resolve(xs[3])) ?? return .None))
+}
+
+/// Reads `/Matrix`; anything else is the identity.
+pub fn Doc.read_mat(d: Doc, o: Obj) -> Mat {
+    let .Array(xs) = d.resolve(o) else { return Mat.id() }
+    if xs.len() < 6 { return Mat.id() }
+    let v: [f64; 6] = [0.0; 6]
+    for i in 0..6u64 { v[i] = as_num(d.resolve(xs[i])) ?? return Mat.id() }
+    Mat { a: v[0], b: v[1], c: v[2], d: v[3], e: v[4], f: v[5] }
+}
