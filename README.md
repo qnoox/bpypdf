@@ -25,8 +25,21 @@
 
 ## Install
 
-bpypdf is not on PyPI yet, so your machine builds it. That needs [Blood](https://github.com/anomalyco/blood) 0.0.22, the compiler, and
-takes about a minute:
+On 64-bit Intel or AMD Linux, with Python 3.10 or newer:
+
+```sh
+pip install https://github.com/qnoox/bpypdf/releases/download/v0.1.0/bpypdf-0.1.0-py3-none-manylinux_2_34_x86_64.whl
+```
+
+That is the ready-built package from the [latest release](https://github.com/qnoox/bpypdf/releases/latest). It needs glibc 2.34 or newer, which
+Ubuntu 22.04, Debian 12 and RHEL 9 have, and nothing else. bpypdf is not on PyPI yet.
+
+<details>
+<summary><b>Build it yourself</b>, for the newest code or another system</summary>
+
+<br>
+
+This needs [Blood](https://github.com/anomalyco/blood) 0.0.22, the compiler, and takes about a minute:
 
 ```sh
 curl -fsSLO https://raw.githubusercontent.com/anomalyco/blood/v0.0.22/tools/install/install.sh
@@ -35,8 +48,10 @@ sh install.sh --version 0.0.22
 pip install git+https://github.com/qnoox/bpypdf
 ```
 
-It is tested on Linux x86-64 with glibc 2.34 or newer, on Python 3.10 to 3.14. Blood also targets macOS, Windows and Linux on ARM, but
-nobody has tried bpypdf there. If you do, please [open an issue](https://github.com/qnoox/bpypdf/issues) and say how it went.
+Blood also targets macOS, Windows and Linux on ARM, but nobody has tried bpypdf there. If you do, please
+[open an issue](https://github.com/qnoox/bpypdf/issues) and say how it went.
+
+</details>
 
 ## Use it
 
