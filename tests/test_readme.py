@@ -88,6 +88,11 @@ def test_shell(folder):
 
 
 def test_links_to_files():
+    # PyPI shows this file too, so links into the repository have to be complete.
     root = Path(__file__).resolve().parent.parent
-    for target in re.findall(r'(?:\]\(|src="|srcset=")([^)"#:]+)[)"]', README):
+    inside = re.findall(r"https://(?:raw\.githubusercontent\.com/qnoox/bpypdf/main|github\.com/qnoox/bpypdf/blob/main)/([^)\"#]+)", README)
+    assert len(inside) >= 6
+    for target in inside:
         assert (root / target).exists(), target
+    for target in re.findall(r'(?:\]\(|src="|srcset=")([^)"]+)', README):
+        assert target.startswith(("https://", "#")), target

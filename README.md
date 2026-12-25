@@ -1,4 +1,4 @@
-<h1><img alt="bpypdf" src="docs/banner.png"></h1>
+<h1><img alt="bpypdf" src="https://raw.githubusercontent.com/qnoox/bpypdf/main/docs/banner.png"></h1>
 
 **Read, change, search and clean PDF files from Python.** The API you know from
 [pypdf](https://github.com/py-pdf/pypdf), on an engine written from scratch in
@@ -10,8 +10,8 @@
 ```
 
 <picture>
-  <source media="(prefers-color-scheme: dark)" srcset="docs/speed-dark.svg">
-  <img alt="Bar chart of how many times faster bpypdf is than pypdf. The numbers are in the table under Speed." src="docs/speed-light.svg" width="720">
+  <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/qnoox/bpypdf/main/docs/speed-dark.svg">
+  <img alt="Bar chart of how many times faster bpypdf is than pypdf. The numbers are in the table under Speed." src="https://raw.githubusercontent.com/qnoox/bpypdf/main/docs/speed-light.svg" width="720">
 </picture>
 
 - **Faster.** Text comes out tens of times faster, and threads help because the engine runs without the GIL.
@@ -25,14 +25,12 @@
 
 ## Install
 
-On 64-bit Intel or AMD Linux, with Python 3.10 or newer:
-
 ```sh
-pip install https://github.com/qnoox/bpypdf/releases/download/v0.1.0/bpypdf-0.1.0-py3-none-manylinux_2_34_x86_64.whl
+pip install bpypdf
 ```
 
-That is the ready-built package from the [latest release](https://github.com/qnoox/bpypdf/releases/latest). It needs glibc 2.34 or newer, which
-Ubuntu 22.04, Debian 12 and RHEL 9 have, and nothing else. bpypdf is not on PyPI yet.
+There is a ready-built package for 64-bit Intel and AMD Linux with glibc 2.34 or newer, which Ubuntu 22.04, Debian 12 and RHEL 9 have, and
+Python 3.10 or newer. It needs nothing else.
 
 <details>
 <summary><b>Build it yourself</b>, for the newest code or another system</summary>
@@ -262,7 +260,7 @@ What this does not give you:
   constant-time: do not use it where others can measure your timing.
 - `remove_text()` and `remove_images()` work on whole pages. There is no redaction of a single area yet.
 
-Found a hole? Please report it [in private](SECURITY.md).
+Found a hole? Please report it [in private](https://github.com/qnoox/bpypdf/blob/main/SECURITY.md).
 
 ## Develop
 
@@ -276,7 +274,7 @@ python tools/fuzz.py 60                         # a minute of damaged files
 ruff check . && ruff format --check . && mypy
 ```
 
-After changing Blood code, run `python tools/build.py`. [docs/PRD.md](docs/PRD.md) has the requirements, the design decisions and the
+After changing Blood code, run `python tools/build.py`. [docs/PRD.md](https://github.com/qnoox/bpypdf/blob/main/docs/PRD.md) has the requirements, the design decisions and the
 test plan.
 
 Bug reports and pull requests are welcome. A PDF that shows the problem helps most, but everyone can see it: leave out anything private.
@@ -290,5 +288,5 @@ Bug reports and pull requests are welcome. A PDF that shows the problem helps mo
 
 ## Licence
 
-[BSD 3-Clause](LICENSE), like pypdf. [THIRD_PARTY.md](THIRD_PARTY.md) lists what comes from others. bpypdf is a separate project and is not
+[BSD 3-Clause](https://github.com/qnoox/bpypdf/blob/main/LICENSE), like pypdf. [THIRD_PARTY.md](https://github.com/qnoox/bpypdf/blob/main/THIRD_PARTY.md) lists what comes from others. bpypdf is a separate project and is not
 endorsed by the pypdf authors.

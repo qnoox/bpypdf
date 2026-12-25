@@ -1,0 +1,38 @@
+# Sends the wheel that is attached to a release to PyPI. It runs when a release is published, and never
+# otherwise. PyPI trusts this file in this repository, so there is no password or token to keep or lose.
+name: Publish to PyPI
+
+on:
+  release:
+    types: [published]
+
+permissions: {}
+
+jobs:
+  pypi:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    environment:
+      name: pypi
+      url: https://pypi.org/project/bpypdf/
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - name: Get the wheel from the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          TAG: ${{ github.event.release.tag_name }}
+        run: |
+          gh release download "$TAG" --repo "$REPO" --pattern '*.whl' --dir dist
+          ls -l dist && sha256sum dist/*
+          # Exactly one wheel, and of this version.
+          [ "$(ls dist | wc -l)" = 1 ]
+          [ -f "$(echo dist/bpypdf-"${TAG#v}"-py3-none-*.whl)" ]
+      - name: Send it to PyPI
+        run: |
+          python3 -m venv uv
+          echo 'uv==0.11.32 --hash=sha256:3da76cd4e2697de30928b8a8524bd39183ac1e08cb7e72833807c022b7cba6c4' > uv.txt
+          uv/bin/pip install --quiet --only-binary :all: --require-hashes -r uv.txt
+          uv/bin/uv publish --trusted-publishing always dist/*.whl
