@@ -1,0 +1,95 @@
+/// Taking text or images out of page content for good.
+namespace bpypdf
+
+/// What to remove, and the form XObjects that were rewritten so far.
+priv struct Stripper { text: bool, images: bool, made: Map<u32, u32>, bytes: u64 }
+
+/// Removes text, images or both from a page, including the forms it draws. What is removed also
+/// goes from the page's resources, so a saved file does not hold it. Annotations are left alone.
+pub fn Doc.strip(mut d: Doc, num: u32, text: bool, images: bool) fails { Error } {
+    let own = if d.get_dict(d.page_dict(num)?, "Resources") is .Some(r) { r.to_owned() } else { Dict.new() }
+    let s = Stripper { text, images, made: Map.new(), bytes: 0 }
+    let res = d.strip_resources(mut s, own, 0)?
+    let code = d.strip_code(mut s, d.content(num)?, res)?
+    let _ = d.set_key(num, "Resources", .Dict(move res))
+    d.set_content(num, move code)?
+    // A page thumbnail is a picture of what was removed.
+    let _ = d.drop_key(num, "Thumb")
+}
+
+/// Resources without the images, and with rewritten forms.
+priv fn Doc.strip_resources(mut d: Doc, mut s: Stripper, res: Dict, depth: u64) -> Dict fails { Error } {
+    let out = res.clone()
+    let objects = if d.get_dict(res, "XObject") is .Some(x) { x.to_owned() } else { return out }
+    let kept = Dict.new()
+    for e in objects.items {
+        let kind = if d.resolve(e.val) is .Stream(x) { d.get_name(x.dict, "Subtype") } else { "" }
+        if kind == "Image" {
+            if !s.images { kept.set(e.key, e.val.clone()) }
+        } else if kind == "Form" && e.val is .Ref { num, .. } {
+            kept.set(e.key, Obj.Ref { num: d.strip_form(mut s, num, out, depth + 1)?, gen: 0 })
+        } else if !s.images {
+            kept.set(e.key, e.val.clone())
+        }
+    }
+    out.set("XObject", .Dict(move kept))
+    out
+}
+
+/// A copy of a form without the unwanted parts. The original may be in use on other pages.
+priv fn Doc.strip_form(mut d: Doc, mut s: Stripper, num: u32, above: Dict, depth: u64) -> u32 fails { Error } {
+    if s.made.lookup(num) is .Some(n) { return n }
+    let made = d.add(.Null)?
+    s.made.insert(num, made)
+    // Too deep to follow: an empty form, rather than one that still holds what was to go.
+    if depth > MAX_DEPTH / 8 { return made }
+    let old = if d.at(num) is .Stream(x) { x.clone() } else { return made }
+    let code = try { d.decode(old, MAX_STREAM)?.bytes } catch { Error.Limit(m) => fail Error.Limit(m), _ => [] }
+    let dict = old.dict.clone()
+    let res = above.clone()
+    if d.get_dict(dict, "Resources") is .Some(r) {
+        let own = r.to_owned()
+        res = d.strip_resources(mut s, own, depth)?
+        dict.set("Resources", .Dict(res.clone()))
+    }
+    let left = d.strip_code(mut s, code, res)?
+    for key in ["Filter", "DecodeParms", "Length", "F", "FFilter", "FDecodeParms"] { let _ = dict.remove(key) }
+    d.put(made, .Stream(Stream { dict: move dict, data: .Owned(move left) }))?
+    made
+}
+
+/// Copies content operator by operator, leaving out the unwanted ones.
+priv fn Doc.strip_code(d: Doc, mut s: Stripper, src: [u8], res: Dict) -> Vec<u8> fails { Error } {
+    s.bytes += src.len()
+    if s.bytes > MAX_CONTENT { fail .Limit("the page content is larger than the limit") }
+    let out: Vec<u8> = Vec.with_capacity(src.len())
+    let objects = if d.get_dict(res, "XObject") is .Some(x) { x.to_owned() } else { Dict.new() }
+    let p: u64 = 0
+    // Where the operands of the next operator begin.
+    let from: u64 = 0
+    let name = ""
+    while true {
+        match move next_token(src, mut p, 0, false)? {
+            .End => break
+            .Value(v) => if move v is .Name(n) { name = n.clone() }
+            .Word { start, end } => {
+                let op = src[start..end]
+                let image = std.bytes.eq(op, b"BI")
+                if image { p = skip_inline_image(src, p) }
+                let shows = std.bytes.eq(op, b"Tj") || std.bytes.eq(op, b"TJ") || std.bytes.eq(op, b"'") || std.bytes.eq(op, b"\"")
+                let gone = image && s.images || shows && s.text || std.bytes.eq(op, b"Do") && !objects.has(name)
+                if s.text && std.bytes.eq(op, b"BDC") {
+                    // The properties of marked content can repeat the text.
+                    out.push_bytes(b"/Span BMC\n")
+                } else if !gone {
+                    out.push_bytes(src[skip_space(src, from)..p])
+                    out.push('\n')
+                }
+                from = p
+                name = ""
+            }
+            _ => {}
+        }
+    }
+    out
+}

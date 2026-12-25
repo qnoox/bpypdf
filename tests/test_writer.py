@@ -3,7 +3,6 @@ from __future__ import annotations
 import io
 
 import pytest
-
 from bpypdf import PageObject, PageRange, PdfReader, PdfWriter, errors
 from bpypdf.generic import Fit, NameObject
 from samples import form, line, obj, pages

@@ -9,7 +9,7 @@ assigned into a document, and is live from then on.
 from __future__ import annotations
 
 from collections.abc import Iterable, Iterator, Mapping, MutableMapping, MutableSequence
-from typing import TYPE_CHECKING, Any, Union
+from typing import TYPE_CHECKING, Any
 
 from . import errors
 
@@ -287,9 +287,8 @@ class _Container(PdfObject):
     def __eq__(self, other: object) -> bool:
         if self is other:
             return True
-        if isinstance(other, _Container) and self._doc is not None and self._doc is other._doc:
-            if (self._num, self._path) == (other._num, other._path):
-                return True
+        if isinstance(other, _Container) and self._doc and (self._doc, self._num, self._path) == (other._doc, other._num, other._path):
+            return True
         if isinstance(self, DictionaryObject) and isinstance(other, Mapping):
             return dict(self) == dict(other)
         if isinstance(self, ArrayObject) and isinstance(other, (list, tuple, ArrayObject)):
@@ -524,7 +523,7 @@ class RectangleObject(ArrayObject):
     def height(self) -> float:
         return self.top - self.bottom  # type: ignore[no-any-return]
 
-    def _pair(x: int, y: int) -> Any:  # type: ignore[misc]  # noqa: N805
+    def _pair(x: int, y: int) -> Any:  # type: ignore[misc]
         def get(self: RectangleObject) -> tuple[float, float]:
             return self._data[x], self._data[y]
 
@@ -594,8 +593,11 @@ class Fit:
     def fit_box_vertically(cls, left: float | None = None) -> Fit:
         return cls("/FitBV", (left,))
 
+    def _tail(self) -> list[Any]:
+        return [self.fit_type, *self.fit_args]
+
     def _array(self, page: IndirectObject) -> ArrayObject:
-        return ArrayObject([page, self.fit_type, *self.fit_args])
+        return ArrayObject([page, *self._tail()])
 
     def __repr__(self) -> str:
         return f"Fit({self.fit_type!r}, {self.fit_args})"
@@ -640,4 +642,3 @@ class Destination(dict[str, Any], PdfObject):
 
 
 OutlineItem = Destination
-Value = Union[PdfObject, str, bytes, int, float, bool, None]

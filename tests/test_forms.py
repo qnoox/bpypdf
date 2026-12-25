@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import pytest
-
 from bpypdf import PdfReader, PdfWriter
 from bpypdf.generic import NameObject
 from samples import FORM, form, line, pages

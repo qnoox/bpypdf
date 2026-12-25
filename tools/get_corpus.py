@@ -28,14 +28,14 @@ def digest(files: dict[str, bytes]) -> str:
 
 def main() -> None:
     with urllib.request.urlopen(URL, timeout=120) as response:
-        archive = tarfile.open(fileobj=io.BytesIO(response.read()))
+        packed = io.BytesIO(response.read())
     files = {}
-    for member in archive:
-        _, _, path = member.name.partition("/")
-        if member.isfile() and path.startswith("resources/") and path.endswith(".pdf"):
+    with tarfile.open(fileobj=packed) as archive:
+        for member in archive:
+            _, _, path = member.name.partition("/")
             source = archive.extractfile(member)
-            assert source
-            files[path.removeprefix("resources/")] = source.read()
+            if source and path.startswith("resources/") and path.endswith(".pdf"):
+                files[path.removeprefix("resources/")] = source.read()
     if digest(files) != DIGEST:
         raise SystemExit("the download is not what was expected; nothing was written")
     for name, data in files.items():

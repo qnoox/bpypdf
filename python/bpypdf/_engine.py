@@ -63,6 +63,7 @@ _CALLS: dict[str, tuple[Any, ...]] = {
     "image": (_n, _n, _q),
     "audit": (),
     "sanitize": (_n,),
+    "strip": (_n, _n),
 }
 
 _ERRORS: dict[int, type[errors.PyPdfError]] = {
@@ -166,7 +167,7 @@ class Document:
         if size <= 0:
             return b""
         # Filled in place, so a large result is copied once and not twice.
-        out = _bytes_from_size(None, size)
+        out: bytes = _bytes_from_size(None, size)
         if _lib.bpdf_take(self._handle, _bytes_address(out), size) != size + 1:
             raise _trap()
         return out
@@ -186,9 +187,8 @@ class Document:
     def call(self, name: str, *args: Any) -> bytes:
         """Runs `bpdf_<name>`. Bytes and strings are passed with their length."""
         flat: list[Any] = []
-        for a in args:
-            if isinstance(a, str):
-                a = a.encode("utf-8", "replace")
+        for arg in args:
+            a = arg.encode("utf-8", "replace") if isinstance(arg, str) else arg
             if isinstance(a, bytes):
                 flat += (a, len(a))
             elif isinstance(a, tuple):

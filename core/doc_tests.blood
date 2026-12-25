@@ -1,0 +1,134 @@
+/// The engine from file to file: load, repair, change, save, load again.
+namespace bpypdf
+
+/// A one-page file as a person would write it, without a cross-reference table: the loader has to
+/// find the objects itself.
+priv fn file(content: str, more: str) -> Vec<u8> {
+    let s = "%PDF-1.7\n1 0 obj<</Type/Catalog/Pages 2 0 R>>endobj\n2 0 obj<</Type/Pages/Count 1/Kids[3 0 R]/MediaBox[0 0 612 792]>>endobj\n"
+    s.push("3 0 obj<</Type/Page/Parent 2 0 R/Contents 4 0 R/Resources<</Font<</F1 5 0 R>>>>>>endobj\n")
+    s.push("4 0 obj<</Length ${content.len()}>>stream\n$content\nendstream endobj\n")
+    s.push("5 0 obj<</Type/Font/Subtype/Type1/BaseFont/Helvetica>>endobj\n$more")
+    s.push("trailer<</Root 1 0 R>>\n")
+    let b: [u8] = s
+    b.to_vec()
+}
+
+priv fn hello() -> Vec<u8> { file("BT /F1 12 Tf 72 700 Td (Hello big world) Tj ET", "") }
+
+priv fn first_text(d: Doc) -> str fails { Error } {
+    let cache = FontCache.new()
+    d.text(d.page(0)?, mut cache, false)?
+}
+
+test "a file without an index is repaired" {
+    let d = Doc.open(hello(), b"")?
+    assert d.pages.len() == 1 && !d.warnings.is_empty()
+    assert first_text(d)? == "Hello big world"
+}
+
+test "what is not a pdf" {
+    assert (try Doc.open(b"plain text".to_vec(), b"")) is .Err(.NotPdf(_))
+    assert (try Doc.open(b"%PDF-1.7 and nothing else".to_vec(), b"")) is .Err(_)
+}
+
+test "saved files need no repair" {
+    for pack in [false, true] {
+        let d = Doc.open(hello(), b"")?
+        let e = Doc.open(d.save(pack)?, b"")?
+        assert e.warnings.is_empty() && first_text(e)? == "Hello big world"
+        // Saving is stable from the second time on.
+        let once = e.save(pack)?
+        let f = Doc.open(once.clone(), b"")?
+        assert std.bytes.eq(f.save(pack)?, once)
+    }
+}
+
+test "encryption round trip" {
+    let seed = std.rand.stream_bytes(9, 32)
+    for bits in [128u64, 256u64] {
+        let d = Doc.open(hello(), b"")?
+        d.encrypt(b"user", b"owner", bits, -4, seed)?
+        let b = d.save(true)?
+        let locked = Doc.open(b.clone(), b"")?
+        assert locked.is_locked() && (try first_text(locked)) is .Err(_)
+        assert locked.unlock(b"nope")? is .None
+        assert locked.unlock(b"user")? is .User
+        assert first_text(locked)? == "Hello big world"
+        assert first_text(Doc.open(move b, b"owner")?)? == "Hello big world"
+    }
+    let d = Doc.open(hello(), b"")?
+    assert (try d.encrypt(b"", b"", 40, -4, seed)) is .Err(.Argument(_))
+    assert (try d.encrypt(b"", b"", 256, -4, b"short")) is .Err(.Argument(_))
+}
+
+test "append, stamp and transform" {
+    let a = Doc.open(hello(), b"")?
+    let b = Doc.open(file("BT /F1 10 Tf 0 0 Td (stamp) Tj ET", ""), b"")?
+    let made = a.append(b, [0, 0], 1, .Some("Part"), true)?
+    assert made.len() == 2 && a.pages.len() == 3 && a.marks().len() == 1
+    a.stamp(a.page(0)?, b, b.page(0)?, Mat { a: 1.0, b: 0.0, c: 0.0, d: 1.0, e: 100.0, f: 200.0 }, true, false)?
+    let e = Doc.open(a.save(false)?, b"")?
+    let cache = FontCache.new()
+    let words = e.page_words(e.page(0)?, mut cache)?.words
+    assert words.len() == 4 && words[3].text == "stamp" && words[3].x0 == 100.0
+    a.remove_page(0)?
+    assert Doc.open(a.save(true)?, b"")?.pages.len() == 2
+}
+
+test "search spans words and ignores case" {
+    let d = Doc.open(hello(), b"")?
+    let cache = FontCache.new()
+    let hits = d.search("BIG  world", 0, 1, 10, false, mut cache)?
+    assert hits.len() == 1 && hits[0].text == "big world" && hits[0].rects.len() == 1
+    assert d.search("BIG", 0, 1, 10, true, mut cache)?.is_empty()
+}
+
+test "text strings" {
+    for s in ["plain", "caf\u{e9}", "\u{65e5}\u{672c}", "\u{1f600} ok", ""] { assert text_of(text_bytes(s)) == s }
+    assert text_of([0x80, 0x41]) == "\u{2022}A"
+}
+
+test "values are read and written by path" {
+    let d = Doc.open(hello(), b"")?
+    d.set_value(1, "X", .Some(parse_value(b"<</A[1 2]>>")?))?
+    d.set_value(1, "X/A/1", .Some(.Int(5)))?
+    assert d.value_json(1, "X/A/1", true)? == "5"
+    d.set_value(1, "X/A/0", .None)?
+    assert d.value_json(1, "X/A/0", true)? == "5"
+    assert d.value_json(1, "Nope", true)? == ""
+    assert (try d.set_value(1, "No/Such/Place", .Some(.Null))) is .Err(.Argument(_))
+    assert (try d.set_value(999, "", .Some(.Null))) is .Err(.Argument(_))
+    assert (try parse_value(b"1 2")) is .Err(.Argument(_))
+}
+
+test "audit and sanitize" {
+    let bad = file("", "6 0 obj<</S/JavaScript/JS(x)>>endobj 1 0 obj<</Type/Catalog/Pages 2 0 R/OpenAction 6 0 R>>endobj\n")
+    let d = Doc.open(move bad, b"")?
+    let kinds = [f.kind.clone() for f in d.audit()?]
+    assert kinds.contains("javascript") && kinds.contains("open-action")
+    assert !d.sanitize(CLEAN_SCRIPTS)?.is_empty()
+    let e = Doc.open(d.save(false)?, b"")?
+    assert e.audit()?.is_empty()
+}
+
+test "stripping text leaves none of it" {
+    let d = Doc.open(hello(), b"")?
+    d.strip(d.page(0)?, true, false)?
+    assert first_text(d)? == ""
+    let b = d.save(false)?
+    assert std.bytes.find(b, 0, b.len(), b"Hello") == b.len()
+}
+
+test "damaged files never trap" (seed: u64) {
+    let b = hello()
+    let noise = std.rand.stream_bytes(seed, 24)
+    for i in 0..4u64 {
+        let at = (noise[i * 6].to_u64() * 256 + noise[i * 6 + 1].to_u64()) % b.len()
+        b[at] = noise[i * 6 + 2]
+    }
+    if (try Doc.open(move b, b"")) is .Ok(d) {
+        let cache = FontCache.new()
+        for p in d.pages { let _ = try d.text(p, mut cache, true) }
+        let _ = try d.audit()
+    }
+}

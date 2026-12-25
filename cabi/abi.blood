@@ -354,3 +354,9 @@ pub fn c_audit(h: u64) -> i64 { with(h) { mut s => try { bytes_of(std.json.encod
 /// Removes active content; `what` holds the `CLEAN_*` bits.
 @export("bpdf_sanitize")
 pub fn c_sanitize(h: u64, what: u32) -> i64 { with(h) { mut s => try { bytes_of(std.json.encode(s.doc.sanitize(what)?)) } } }
+
+/// Removes text (bit 0) and images (bit 1) from a page's content.
+@export("bpdf_strip")
+pub fn c_strip(h: u64, num: u32, flags: u32) -> i64 {
+    with(h) { mut s => try { s.doc.need_open()?; s.doc.strip(num, (flags & 1) != 0, (flags & 2) != 0)?; [] } }
+}

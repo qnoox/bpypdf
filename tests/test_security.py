@@ -5,7 +5,6 @@ from __future__ import annotations
 import io
 
 import pytest
-
 from bpypdf import PasswordType, PdfReader, PdfWriter, UserAccessPermissions, errors
 from samples import hostile, line, pages
 
@@ -87,7 +86,7 @@ def test_saving_a_decrypted_document_removes_encryption(writer):
 def test_a_locked_document_gives_nothing_away(writer):
     writer.encrypt("x")
     r = PdfReader(writer.to_bytes())
-    for act in (lambda: r.metadata, lambda: r.audit(), lambda: len(r.pages), lambda: PdfWriter().append(r), lambda: PdfWriter(clone_from=r).to_bytes()):
+    for act in (lambda: r.metadata, r.audit, lambda: len(r.pages), lambda: PdfWriter().append(r), lambda: PdfWriter(clone_from=r).to_bytes()):
         with pytest.raises(errors.FileNotDecryptedError):
             act()
 

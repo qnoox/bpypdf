@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import re
-from typing import Any, Union
+from typing import Any
 
 _RANGE = re.compile(r"\s*(-?\d+)?\s*(?:(:)\s*(-?\d+)?\s*(?::\s*(-?\d+)?\s*)?)?$")
 
@@ -11,7 +11,9 @@ _RANGE = re.compile(r"\s*(-?\d+)?\s*(?:(:)\s*(-?\d+)?\s*(?::\s*(-?\d+)?\s*)?)?$"
 class PageRange:
     """A Python slice of pages that can be written as text."""
 
-    def __init__(self, arg: slice | PageRange | str) -> None:
+    _slice: slice[Any, Any, Any]
+
+    def __init__(self, arg: slice[Any, Any, Any] | PageRange | str) -> None:
         if isinstance(arg, PageRange):
             self._slice = arg._slice
         elif isinstance(arg, slice):
@@ -36,7 +38,7 @@ class PageRange:
             return False
         return True
 
-    def to_slice(self) -> slice:
+    def to_slice(self) -> slice[Any, Any, Any]:
         return self._slice
 
     def indices(self, n: int) -> tuple[int, int, int]:
@@ -69,4 +71,4 @@ def parse_pages(spec: str, count: int) -> list[int]:
     return out
 
 
-PageRangeSpec = Union[str, PageRange, tuple[int, int], tuple[int, int, int], list[Any], None]
+PageRangeSpec = str | PageRange | tuple[int, int] | tuple[int, int, int] | list[Any] | None

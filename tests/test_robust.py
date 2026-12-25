@@ -10,7 +10,6 @@ import time
 import zlib
 
 import pytest
-
 from bpypdf import PdfReader, PdfWriter, errors
 from samples import FORM, deflate, form, hostile, line, obj, pages, pdf
 

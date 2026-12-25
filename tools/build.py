@@ -27,7 +27,7 @@ def build(portable: bool = False) -> Path:
     # Built next to the target and moved over it, so a running process keeps its open library.
     temporary = out.with_name(f"new-{os.getpid()}.{SUFFIX}")
     env = dict(os.environ, **({"BLOOD_CPU": "generic"} if portable else {}))
-    if subprocess.run([blood, "build", "bpypdf.cabi", "--emit", "cdylib", "-o", str(temporary)], cwd=ROOT, env=env).returncode:
+    if subprocess.run([blood, "build", "bpypdf.cabi", "--emit", "cdylib", "-o", str(temporary)], cwd=ROOT, env=env, check=False).returncode:
         raise SystemExit("the Blood build failed")
     temporary.replace(out)
     return out

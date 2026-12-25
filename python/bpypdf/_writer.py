@@ -250,7 +250,7 @@ class PdfWriter(PdfDocument):
 
     @property
     def page_layout(self) -> str | None:
-        return self.root_object.get("/PageLayout")  # type: ignore[no-any-return]
+        return super().page_layout
 
     @page_layout.setter
     def page_layout(self, value: str) -> None:
@@ -258,11 +258,34 @@ class PdfWriter(PdfDocument):
 
     @property
     def page_mode(self) -> str | None:
-        return self.root_object.get("/PageMode")  # type: ignore[no-any-return]
+        return super().page_mode
 
     @page_mode.setter
     def page_mode(self, value: str) -> None:
         self.root_object["/PageMode"] = NameObject(value)
+
+    @property
+    def viewer_preferences(self) -> Any:
+        return super().viewer_preferences
+
+    @viewer_preferences.setter
+    def viewer_preferences(self, value: Mapping[str, Any]) -> None:
+        """Such as `{"/HideToolbar": True}`."""
+        self.root_object["/ViewerPreferences"] = DictionaryObject(value)
+
+    def add_js(self, javascript: str) -> None:
+        """Adds a script that viewers run when the document is opened."""
+        root = self.root_object
+        names = root.get("/Names")
+        if not isinstance(names, DictionaryObject):
+            root["/Names"] = names = DictionaryObject()
+        old = names.get("/JavaScript")
+        entries = list(old["/Names"]) if isinstance(old, DictionaryObject) and "/Names" in old else []
+        action = DictionaryObject({"/S": NameObject("/JavaScript"), "/JS": javascript})
+        entries += [f"bpypdf-{len(entries) // 2:06}", self.add_object(action)]
+        # The names in a name tree have to be in order.
+        pairs = sorted(zip(entries[::2], entries[1::2]), key=lambda p: p[0])
+        names["/JavaScript"] = DictionaryObject({"/Names": ArrayObject([x for p in pairs for x in p])})
 
     # ---- Annotations
 
@@ -275,7 +298,9 @@ class PdfWriter(PdfDocument):
         action = DictionaryObject({"/S": NameObject("/URI"), "/URI": uri})
         return self._link(page_number, rect, {"/A": action})
 
-    def add_link(self, page_number: int | PageObject, target: int | PageObject, rect: Iterable[float], fit: Fit | None = None) -> DictionaryObject:
+    def add_link(
+        self, page_number: int | PageObject, target: int | PageObject, rect: Iterable[float], fit: Fit | None = None
+    ) -> DictionaryObject:
         """Makes an area of a page a link to another page."""
         return self._link(page_number, rect, {"/Dest": (fit or Fit.fit())._array(self._page_ref(target))})
 
@@ -283,10 +308,25 @@ class PdfWriter(PdfDocument):
         body = {"/Subtype": NameObject("/Link"), "/Rect": ArrayObject(RectangleObject(rect)._data), "/Border": [0, 0, 0]}
         return self.add_annotation(page, {**body, **what})
 
-    def remove_links(self) -> None:
-        """Removes link annotations from every page."""
+    def remove_annotations(self, subtypes: str | Iterable[str] | None = None) -> None:
+        """Removes annotations from every page, all of them or only some subtypes such as `/Link`."""
         for page in self.pages:
-            page.remove_annotations("/Link")
+            page.remove_annotations(subtypes)
+
+    def remove_links(self) -> None:
+        self.remove_annotations("/Link")
+
+    def remove_images(self) -> None:
+        """Removes all images from the pages and the file."""
+        for page in self.pages:
+            page.remove_images()
+
+    def remove_text(self) -> None:
+        """Removes all text from the pages, and the structure tree, which can repeat it."""
+        for page in self.pages:
+            page.remove_text()
+        for key in ("/StructTreeRoot", "/MarkInfo"):
+            self.root_object.pop(key, None)
 
     # ---- Forms
 
@@ -300,7 +340,8 @@ class PdfWriter(PdfDocument):
         fields = {}
         if any(isinstance(v, bool) for v in values.values()):
             fields = self.get_fields() or {}
-        for name, value in values.items():
+        for name, given in values.items():
+            value = given
             if isinstance(value, bool):
                 hits = [f for n, f in fields.items() if n == name or n.endswith("." + name)]
                 on = next((s for f in hits for s in f.states if s != "/Off"), "/Yes")
@@ -316,7 +357,8 @@ class PdfWriter(PdfDocument):
     def _is_button(self, name: str, value: str) -> bool:
         if not value.startswith("/"):
             return False
-        return any((n == name or n.endswith("." + name)) and f.field_type == "/Btn" for n, f in (self.get_fields() or {}).items())
+        fields = self.get_fields() or {}
+        return any(f.field_type == "/Btn" for n, f in fields.items() if n == name or n.endswith("." + name))
 
     def update_page_form_field_values(
         self, page: Any, fields: Mapping[str, Any], flags: int = 0, auto_regenerate: bool | None = True, flatten: bool = False
@@ -345,7 +387,14 @@ class PdfWriter(PdfDocument):
         By default that is JavaScript, XFA forms, launch, submit and remote actions, attached files
         and multimedia. Web links and metadata stay unless asked for.
         """
-        chosen = dict(scripts=scripts, actions=actions, attachments=attachments, multimedia=multimedia, links=links, metadata=metadata)
+        chosen = {
+            "scripts": scripts,
+            "actions": actions,
+            "attachments": attachments,
+            "multimedia": multimedia,
+            "links": links,
+            "metadata": metadata,
+        }
         what = sum(_CLEAN[k] for k, on in chosen.items() if on)
         return {r["kind"]: r["count"] for r in self._doc.json("sanitize", what)}
 

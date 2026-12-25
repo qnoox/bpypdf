@@ -48,5 +48,9 @@ class BloodTrapError(PyPdfError):
     """
 
 
+class PdfReadWarning(UserWarning):
+    """For `warnings` filters written for pypdf. bpypdf logs its warnings and lists them in `reader.warnings`."""
+
+
 BpypdfError = PyPdfError
-EOOFError = PdfReadError
+ParseError = PyPdfError

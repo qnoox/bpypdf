@@ -7,14 +7,14 @@ from collections.abc import Iterable
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import IO, Any, Union
+from typing import IO, Any
 
 from ._engine import Document, numbers
 from ._page import PageList, PageObject, SearchResult, _search
 from .constants import UserAccessPermissions
-from .generic import DictionaryObject, Destination, IndirectObject, _load
+from .generic import Destination, DictionaryObject, IndirectObject, StreamObject, _load
 
-StrByteType = Union[str, Path, IO[bytes], bytes, bytearray, memoryview]
+StrByteType = str | Path | IO[bytes] | bytes | bytearray | memoryview
 
 
 def read_input(source: StrByteType) -> bytes:
@@ -61,6 +61,12 @@ class DocumentInformation(dict[str, Any]):
     keywords = property(lambda s: s._text("/Keywords"))
     creator = property(lambda s: s._text("/Creator"))
     producer = property(lambda s: s._text("/Producer"))
+    title_raw = property(lambda s: s.get("/Title"))
+    author_raw = property(lambda s: s.get("/Author"))
+    subject_raw = property(lambda s: s.get("/Subject"))
+    keywords_raw = property(lambda s: s.get("/Keywords"))
+    creator_raw = property(lambda s: s.get("/Creator"))
+    producer_raw = property(lambda s: s.get("/Producer"))
     creation_date_raw = property(lambda s: s._text("/CreationDate"))
     modification_date_raw = property(lambda s: s._text("/ModDate"))
 
@@ -211,7 +217,22 @@ class PdfDocument:
     def xmp(self) -> bytes | None:
         """The XMP packet as stored: XML, not parsed."""
         stream = self.root_object.get("/Metadata")
-        return stream.get_data() if hasattr(stream, "get_data") else None
+        return stream.get_data() if isinstance(stream, StreamObject) else None
+
+    @property
+    def page_layout(self) -> str | None:
+        """How viewers lay out pages, such as `/TwoColumnLeft`."""
+        return self.root_object.get("/PageLayout")
+
+    @property
+    def page_mode(self) -> str | None:
+        """What viewers show beside the page, such as `/UseOutlines`."""
+        return self.root_object.get("/PageMode")
+
+    @property
+    def viewer_preferences(self) -> DictionaryObject | None:
+        value = self.root_object.get("/ViewerPreferences")
+        return value if isinstance(value, DictionaryObject) else None
 
     def _destination(self, title: str, target: dict[str, Any]) -> Destination:
         page = target["page"] if target["page"] >= 0 else None

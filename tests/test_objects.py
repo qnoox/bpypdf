@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import pytest
-
 from bpypdf import PdfReader, PdfWriter
 from bpypdf.generic import (
     ArrayObject,
@@ -33,7 +32,7 @@ def test_reading_every_type(x):
     assert x["/Arr"][1][-1] == 3 and x["/Arr"][2]["/K"] == "/V"
     assert x["/Ref"] == "far"
     assert isinstance(x.raw_get("/Ref"), IndirectObject)
-    assert len(x) == 10 and list(x)[0] == "/Int"
+    assert len(x) == 10 and next(iter(x)) == "/Int"
 
 
 def test_missing_keys(x):

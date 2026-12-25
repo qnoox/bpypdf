@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import pytest
-
 from bpypdf import PdfReader
 from samples import line, obj, pages
 

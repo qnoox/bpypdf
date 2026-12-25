@@ -4,9 +4,8 @@ import io
 import logging
 from datetime import datetime, timedelta, timezone
 
-import pytest
-
 import bpypdf
+import pytest
 from bpypdf import PdfReader, PdfWriter, errors
 from samples import line, obj, pages, pdf
 

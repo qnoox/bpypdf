@@ -68,7 +68,7 @@ def _show(value: Any) -> str:
 def info(args: argparse.Namespace) -> None:
     r = _open(args.file, args)
     box = r.pages[0].mediabox if len(r.pages) else None
-    out = {
+    out: dict[str, Any] = {
         "pages": len(r.pages),
         "version": r.pdf_header.removeprefix("%PDF-"),
         "encryption": r.encryption_method,

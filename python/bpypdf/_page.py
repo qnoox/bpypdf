@@ -43,10 +43,8 @@ class Transformation:
     def transform(self, other: Transformation) -> Transformation:
         """This one first, then `other`."""
         a, b, c, d, e, f = self.ctm
-        A, B, C, D, E, F = other.ctm  # noqa: N806
-        return Transformation(
-            (a * A + b * C, a * B + b * D, c * A + d * C, c * B + d * D, e * A + f * C + E, e * B + f * D + F)
-        )
+        A, B, C, D, E, F = other.ctm
+        return Transformation((a * A + b * C, a * B + b * D, c * A + d * C, c * B + d * D, e * A + f * C + E, e * B + f * D + F))
 
     def translate(self, tx: float = 0, ty: float = 0) -> Transformation:
         return self.transform(Transformation((1, 0, 0, 1, tx, ty)))
@@ -60,7 +58,7 @@ class Transformation:
 
     def rotate(self, rotation: float) -> Transformation:
         """Counter-clockwise, in degrees."""
-        quarter = {0: (1, 0), 90: (0, 1), 180: (-1, 0), 270: (0, -1)}.get(rotation % 360)
+        quarter = {0.0: (1, 0), 90.0: (0, 1), 180.0: (-1, 0), 270.0: (0, -1)}.get(float(rotation % 360))
         cos, sin = quarter or (math.cos(math.radians(rotation)), math.sin(math.radians(rotation)))
         return self.transform(Transformation((cos, sin, -sin, cos, 0, 0)))
 
@@ -242,10 +240,7 @@ class PageObject(DictionaryObject):
         """Every word with its box, size and font, in drawing order."""
         got = self._document.json("words", self._num)
         names = got["fonts"]
-        return [
-            Word(w["text"], w["x0"], w["y0"], w["x1"], w["y1"], w["size"], names[w["font"]], w["line"])
-            for w in got["words"]
-        ]
+        return [Word(w["text"], w["x0"], w["y0"], w["x1"], w["y1"], w["size"], names[w["font"]], w["line"]) for w in got["words"]]
 
     def search(self, query: str, *, case_sensitive: bool = False, limit: int = 1000) -> list[SearchResult]:
         """Finds text on this page. Line breaks and spaces match each other."""
@@ -333,9 +328,7 @@ class PageObject(DictionaryObject):
     def merge_rotated_page(self, page2: PageObject, rotation: float, over: bool = True, expand: bool = False) -> None:
         self.merge_transformed_page(page2, Transformation().rotate(rotation), over, expand)
 
-    def merge_translated_page(
-        self, page2: PageObject, tx: float, ty: float, over: bool = True, expand: bool = False
-    ) -> None:
+    def merge_translated_page(self, page2: PageObject, tx: float, ty: float, over: bool = True, expand: bool = False) -> None:
         self.merge_transformed_page(page2, Transformation().translate(tx, ty), over, expand)
 
     # ---- Content
@@ -356,6 +349,14 @@ class PageObject(DictionaryObject):
     def compress_content_streams(self, level: int = -1) -> None:
         """Joins the content into one compressed stream."""
         self.content = self.content
+
+    def remove_text(self) -> None:
+        """Removes all text from the content, not just from view. Text inside images stays."""
+        self._document.call("strip", self._num, 1)
+
+    def remove_images(self) -> None:
+        """Removes all images from the content and the file."""
+        self._document.call("strip", self._num, 2)
 
     @property
     def images(self) -> ImageList:
@@ -379,6 +380,10 @@ class PageObject(DictionaryObject):
         body = DictionaryObject(annotation)
         body["/Type"] = NameObject("/Annot")
         body["/P"] = self.indirect_reference
+        dest = body.get("/Dest")
+        if isinstance(dest, ArrayObject) and len(dest) and isinstance(dest[0], int):
+            # Within a document a target is the page object; a number would mean another file.
+            body["/Dest"] = ArrayObject([IndirectObject(self._document.json("pages")[dest[0]], 0, self._doc), *dest[1:]])
         num = int(self._document.call("add", to_pdf(body, self._document)))
         if self.annotations is None:
             self["/Annots"] = ArrayObject()

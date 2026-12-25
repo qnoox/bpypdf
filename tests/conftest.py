@@ -4,9 +4,8 @@ import io
 import os
 from pathlib import Path
 
-import pytest
-
 import bpypdf
+import pytest
 from samples import line, pages
 
 CORPUS = Path(os.environ.get("BPYPDF_CORPUS", Path(__file__).parent / "corpus"))
