@@ -149,6 +149,17 @@ pub struct Removed { pub kind: str, pub count: u64 }
 pub fn Doc.sanitize(mut d: Doc, what: u32) -> Vec<Removed> fails { Error } {
     d.need_open()?
     let counts: Vec<Removed> = []
+    let root = d.root_num()?
+    // A page or the catalog can be dressed up as an action. It loses the disguise and stays.
+    let keep = d.pages.clone()
+    keep.push(root)
+    for n in keep {
+        while as_dict(d.at(n)) is .Some(x) && d.risk(x) is .Some(r) && (r.2 & what) != 0 {
+            tally(mut counts, r.1, 1)
+            for key in ["JS", "S", "Subtype"] { let _ = d.drop_key(n, key) }
+            let _ = d.set_key(n, "Type", .Name(if n == root { "Catalog" } else { "Page" }))
+        }
+    }
     // Objects that go as a whole, so that references to them go too.
     let bad: Vec<bool> = Vec.filled(d.index.len(), false)
     for i in 0..d.objs.len() {
@@ -157,7 +168,6 @@ pub fn Doc.sanitize(mut d: Doc, what: u32) -> Vec<Removed> fails { Error } {
             tally(mut counts, r.1, 1)
         }
     }
-    let root = d.root_num()?
     if d.root() is .Some(r) {
         let x = r.to_owned()
         if (what & (CLEAN_SCRIPTS | CLEAN_ACTIONS)) != 0 && as_dict(d.get(x, "OpenAction")) is .Some(a) && !is_named(a, "S", "GoTo") {

@@ -37,6 +37,8 @@ def use(data: bytes) -> None:
     w.flatten()
     w.sanitize()
     w.compress_identical_objects()
+    w.remove_images()
+    w.remove_text()
     for compact in (False, True):
         assert len(PdfReader(w.to_bytes(compact=compact)).pages) == len(r.pages)
 

@@ -165,3 +165,9 @@ def test_names_in_old_encodings_keep_working(check):
     check(w)
     y = PdfReader(w.to_bytes()).root_object["/X"]
     assert y["/Copy"] == "/na\xefve" and len(list(y.values())) == 4
+
+
+def test_quotes_in_names(writer):
+    writer.root_object['/a"b\\c'] = {'/x"': [1, {'/"': 2}]}
+    d = PdfReader(writer.to_bytes()).root_object['/a"b\\c']
+    assert list(d) == ['/x"'] and d['/x"'][1]['/"'] == 2

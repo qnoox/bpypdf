@@ -74,68 +74,25 @@ priv fn gmul(a: u8, b: u8) -> u8 {
     acc
 }
 
-/// Lookup tables, computed once per key set-up from the field arithmetic rather than pasted in.
-priv struct AesTables {
-    sbox: Vec<u8>
-    inv: Vec<u8>
-    enc: Vec<u32>
-    dec: Vec<u32>
-}
-
-@inline
-@overflow(wrap)
-priv fn rotl8(x: u8, n: u8) -> u8 { (x << n) | (x >> (8 - n)) }
 
 @inline
 @overflow(wrap)
 priv fn rotr32(x: u32, n: u32) -> u32 { if n == 0 { x } else { (x >> n) | (x << (32 - n)) } }
 
-@overflow(wrap)
-priv fn AesTables.new() -> AesTables {
-    let sbox: Vec<u8> = Vec.filled(256, 0u8)
-    let inv: Vec<u8> = Vec.filled(256, 0u8)
-    // `p` runs through every non-zero field element as powers of 3, `q` through their inverses.
-    let p: u8 = 1
-    let q: u8 = 1
-    while true {
-        p = p ^ (p << 1) ^ (if p >= 128 { 0x1bu8 } else { 0u8 })
-        q = q ^ (q << 1)
-        q = q ^ (q << 2)
-        q = q ^ (q << 4)
-        if q >= 128 { q = q ^ 0x09 }
-        let x = q ^ rotl8(q, 1) ^ rotl8(q, 2) ^ rotl8(q, 3) ^ rotl8(q, 4) ^ 0x63
-        sbox[p.to_u64()] = x
-        if p == 1 { break }
-    }
-    sbox[0] = 0x63
-    for i in 0..256u64 { inv[sbox[i].to_u64()] = i.to_u8() }
-    let enc: Vec<u32> = Vec.with_capacity(256)
-    let dec: Vec<u32> = Vec.with_capacity(256)
-    for i in 0..256u64 {
-        let s = sbox[i]
-        enc.push(gmul(s, 2).to_u32() << 24 | s.to_u32() << 16 | s.to_u32() << 8 | gmul(s, 3).to_u32())
-        let t = inv[i]
-        dec.push(gmul(t, 14).to_u32() << 24 | gmul(t, 9).to_u32() << 16 | gmul(t, 13).to_u32() << 8 | gmul(t, 11).to_u32())
-    }
-    AesTables { sbox, inv, enc, dec }
-}
-
 /// An AES key schedule for both directions.
 pub struct Aes {
-    priv tables: AesTables
     priv enc: Vec<u32>
     priv dec: Vec<u32>
     priv rounds: u64
 }
 
 @overflow(wrap)
-priv fn sub_word(sbox: [u8], w: u32) -> u32 {
-    sbox[(w >> 24).to_u64()].to_u32() << 24 | sbox[(w >> 16 & 255).to_u64()].to_u32() << 16
-        | sbox[(w >> 8 & 255).to_u64()].to_u32() << 8 | sbox[(w & 255).to_u64()].to_u32()
+priv fn sub_word(w: u32) -> u32 {
+    AES_BOX[(w >> 24).to_u64()].to_u32() << 24 | AES_BOX[(w >> 16 & 255).to_u64()].to_u32() << 16
+        | AES_BOX[(w >> 8 & 255).to_u64()].to_u32() << 8 | AES_BOX[(w & 255).to_u64()].to_u32()
 }
 
 pub fn Aes.new(key: [u8]) -> Aes requires key.len() == 16 || key.len() == 32 {
-    let tables = AesTables.new()
     let nk = key.len() / 4
     let rounds = nk + 6
     let enc: Vec<u32> = Vec.with_capacity(4 * (rounds + 1))
@@ -144,10 +101,10 @@ pub fn Aes.new(key: [u8]) -> Aes requires key.len() == 16 || key.len() == 32 {
     for i in nk..(4 * (rounds + 1)) {
         let t = enc[i - 1]
         if i % nk == 0 {
-            t = sub_word(tables.sbox, rotr32(t, 24)) ^ (rcon.to_u32() << 24)
+            t = sub_word(rotr32(t, 24)) ^ (rcon.to_u32() << 24)
             rcon = gmul(rcon, 2)
         } else if nk == 8 && i % nk == 4 {
-            t = sub_word(tables.sbox, t)
+            t = sub_word(t)
         }
         enc.push(enc[i - nk] ^ t)
     }
@@ -156,79 +113,73 @@ pub fn Aes.new(key: [u8]) -> Aes requires key.len() == 16 || key.len() == 32 {
     for r in 0..=rounds {
         for c in 0..4u64 {
             let w = enc[(rounds - r) * 4 + c]
-            if r > 0 && r < rounds { w = inv_mix(tables, w) }
+            if r > 0 && r < rounds { w = inv_mix(w) }
             dec.push(w)
         }
     }
-    Aes { tables, enc, dec, rounds }
+    Aes { enc, dec, rounds }
 }
 
-priv fn inv_mix(t: AesTables, w: u32) -> u32 {
-    let s = t.sbox.view_of()
-    let d = t.dec.view_of()
-    d[s[(w >> 24).to_u64()].to_u64()] ^ rotr32(d[s[(w >> 16 & 255).to_u64()].to_u64()], 8)
-        ^ rotr32(d[s[(w >> 8 & 255).to_u64()].to_u64()], 16) ^ rotr32(d[s[(w & 255).to_u64()].to_u64()], 24)
+priv fn inv_mix(w: u32) -> u32 {
+    AES_DEC[AES_BOX[(w >> 24).to_u64()].to_u64()] ^ rotr32(AES_DEC[AES_BOX[(w >> 16 & 255).to_u64()].to_u64()], 8)
+        ^ rotr32(AES_DEC[AES_BOX[(w >> 8 & 255).to_u64()].to_u64()], 16) ^ rotr32(AES_DEC[AES_BOX[(w & 255).to_u64()].to_u64()], 24)
 }
 
 @inline
-priv fn round_word(t: [u32], a: u32, b: u32, c: u32, d: u32, k: u32) -> u32 {
+priv fn round_word(t: [u32; 256], a: u32, b: u32, c: u32, d: u32, k: u32) -> u32 {
     t[(a >> 24).to_u64()] ^ rotr32(t[(b >> 16 & 255).to_u64()], 8) ^ rotr32(t[(c >> 8 & 255).to_u64()], 16)
         ^ rotr32(t[(d & 255).to_u64()], 24) ^ k
 }
 
 @inline
 @overflow(wrap)
-priv fn last_word(s: [u8], a: u32, b: u32, c: u32, d: u32, k: u32) -> u32 {
+priv fn last_word(s: [u8; 256], a: u32, b: u32, c: u32, d: u32, k: u32) -> u32 {
     (s[(a >> 24).to_u64()].to_u32() << 24 | s[(b >> 16 & 255).to_u64()].to_u32() << 16
         | s[(c >> 8 & 255).to_u64()].to_u32() << 8 | s[(d & 255).to_u64()].to_u32()) ^ k
 }
 
 pub fn Aes.encrypt_block(a: Aes, x: [u32; 4]) -> [u32; 4] {
     let k = a.enc.view_of()
-    let t = a.tables.enc.view_of()
     let s0 = x[0] ^ k[0]
     let s1 = x[1] ^ k[1]
     let s2 = x[2] ^ k[2]
     let s3 = x[3] ^ k[3]
     for r in 1..a.rounds {
         let i = r * 4
-        let n0 = round_word(t, s0, s1, s2, s3, k[i])
-        let n1 = round_word(t, s1, s2, s3, s0, k[i + 1])
-        let n2 = round_word(t, s2, s3, s0, s1, k[i + 2])
-        let n3 = round_word(t, s3, s0, s1, s2, k[i + 3])
+        let n0 = round_word(AES_ENC, s0, s1, s2, s3, k[i])
+        let n1 = round_word(AES_ENC, s1, s2, s3, s0, k[i + 1])
+        let n2 = round_word(AES_ENC, s2, s3, s0, s1, k[i + 2])
+        let n3 = round_word(AES_ENC, s3, s0, s1, s2, k[i + 3])
         s0 = n0
         s1 = n1
         s2 = n2
         s3 = n3
     }
     let i = a.rounds * 4
-    let b = a.tables.sbox.view_of()
-    [last_word(b, s0, s1, s2, s3, k[i]), last_word(b, s1, s2, s3, s0, k[i + 1]),
-     last_word(b, s2, s3, s0, s1, k[i + 2]), last_word(b, s3, s0, s1, s2, k[i + 3])]
+    [last_word(AES_BOX, s0, s1, s2, s3, k[i]), last_word(AES_BOX, s1, s2, s3, s0, k[i + 1]),
+     last_word(AES_BOX, s2, s3, s0, s1, k[i + 2]), last_word(AES_BOX, s3, s0, s1, s2, k[i + 3])]
 }
 
 pub fn Aes.decrypt_block(a: Aes, x: [u32; 4]) -> [u32; 4] {
     let k = a.dec.view_of()
-    let t = a.tables.dec.view_of()
     let s0 = x[0] ^ k[0]
     let s1 = x[1] ^ k[1]
     let s2 = x[2] ^ k[2]
     let s3 = x[3] ^ k[3]
     for r in 1..a.rounds {
         let i = r * 4
-        let n0 = round_word(t, s0, s3, s2, s1, k[i])
-        let n1 = round_word(t, s1, s0, s3, s2, k[i + 1])
-        let n2 = round_word(t, s2, s1, s0, s3, k[i + 2])
-        let n3 = round_word(t, s3, s2, s1, s0, k[i + 3])
+        let n0 = round_word(AES_DEC, s0, s3, s2, s1, k[i])
+        let n1 = round_word(AES_DEC, s1, s0, s3, s2, k[i + 1])
+        let n2 = round_word(AES_DEC, s2, s1, s0, s3, k[i + 2])
+        let n3 = round_word(AES_DEC, s3, s2, s1, s0, k[i + 3])
         s0 = n0
         s1 = n1
         s2 = n2
         s3 = n3
     }
     let i = a.rounds * 4
-    let b = a.tables.inv.view_of()
-    [last_word(b, s0, s3, s2, s1, k[i]), last_word(b, s1, s0, s3, s2, k[i + 1]),
-     last_word(b, s2, s1, s0, s3, k[i + 2]), last_word(b, s3, s2, s1, s0, k[i + 3])]
+    [last_word(AES_BACK, s0, s3, s2, s1, k[i]), last_word(AES_BACK, s1, s0, s3, s2, k[i + 1]),
+     last_word(AES_BACK, s2, s1, s0, s3, k[i + 2]), last_word(AES_BACK, s3, s2, s1, s0, k[i + 3])]
 }
 
 priv fn load_block(d: [u8], at: u64) -> [u32; 4] {

@@ -23,14 +23,16 @@ class PdfReader(PdfDocument):
         data = read_input(stream)
         if not data:
             raise errors.EmptyFileError("the file is empty")
-        self._doc = Document.open(data, b"")
-        self._info = self._doc.json("info")
         self.strict = strict
-        if password is not None and self.is_encrypted and not self.decrypt(password):
+        # A wrong password leaves the document locked, as no password does.
+        first = password.encode("utf-8") if isinstance(password, str) else password or b""
+        self._doc = Document.open(data, first)
+        self._info = self._doc.json("info")
+        locked = self.is_encrypted and not self._info["access"]
+        if locked and password is not None and not self.decrypt(password):
             self.close()
             raise errors.WrongPasswordError("the password does not open this file")
-        if password is None or not self.is_encrypted:
-            self._after_open()
+        self._after_open()
 
     def _after_open(self) -> None:
         self._info = self._doc.json("info")

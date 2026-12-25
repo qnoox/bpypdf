@@ -73,7 +73,9 @@ pub fn Doc.value_json(d: Doc, num: u32, path: str, follow: bool) -> str fails { 
 }
 
 priv fn push_place(mut out: std.bytes.Bytes, num: u32, path: str) {
-    out.push_str("{\"at\":[$num,\"$path\"],")
+    out.push_str("{\"at\":[$num,")
+    out.push_str(std.json.encode(path))
+    out.push_str("],")
 }
 
 priv fn push_entries(mut out: std.bytes.Bytes, kind: str, x: Dict) {

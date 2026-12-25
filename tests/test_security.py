@@ -154,3 +154,12 @@ def test_scripts_hidden_in_object_streams_are_found():
     packed = w.to_bytes(compact=True)
     assert b"app.alert" not in packed
     assert "app.alert(1)" in {f.detail for f in PdfReader(packed).audit()}
+
+
+def test_sanitize_never_drops_a_page_that_poses_as_a_script():
+    w = PdfWriter(clone_from=pages(line("Still here"), page="/S/JavaScript/JS(evil\\(\\))", catalog="/JS(evil\\(\\))"))
+    assert w.sanitize() == {"javascript": 2}
+    w.remove_images()
+    data = w.to_bytes()
+    assert b"evil" not in data
+    assert PdfReader(data, strict=True).extract_text() == ["Still here"]

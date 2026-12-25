@@ -60,4 +60,28 @@ for name, key in [
     text += "/// Character codes to Unicode; zero is undefined.\n" + encoding(name, key) + "\n"
 text += "/// Widths of codes 32 to 255 in thousandths of an em, WinAnsi order except for the symbol fonts.\n"
 text += f"pub const CORE_WIDTHS: [[u16; 224]; {len(CORE)}] = [\n" + "".join(widths(f) for f in CORE) + "]\n"
+
+
+def aes_tables():
+    """The S-box, its inverse, and both combined with (Inv)MixColumns, from the definitions in FIPS 197."""
+
+    def times(a, b):
+        out = 0
+        while b:
+            out ^= a if b & 1 else 0
+            a = a << 1 ^ (0x11B if a & 0x80 else 0)
+            b >>= 1
+        return out
+
+    inverse = [0] + [next(y for y in range(256) if times(x, y) == 1) for x in range(1, 256)]
+    box = [0x63 ^ y ^ (r := y << 8 | y) >> 7 & 255 ^ r >> 6 & 255 ^ r >> 5 & 255 ^ r >> 4 & 255 for y in inverse]
+    back = [box.index(x) for x in range(256)]
+    enc = [times(s, 2) << 24 | s << 16 | s << 8 | times(s, 3) for s in box]
+    dec = [times(s, 14) << 24 | times(s, 9) << 16 | times(s, 13) << 8 | times(s, 11) for s in back]
+    return [("AES_BOX", "u8", box), ("AES_BACK", "u8", back), ("AES_ENC", "u32", enc), ("AES_DEC", "u32", dec)]
+
+
+text += "\n// AES: the S-box, its inverse, and both combined with a column mix.\n"
+for name, kind, values in aes_tables():
+    text += f"pub const {name}: [{kind}; 256] = [\n{rows(values, 16 if kind == 'u8' else 10)}]\n"
 OUT.write_text(text)
