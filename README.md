@@ -1,4 +1,4 @@
-# bpypdf
+<h1><img alt="bpypdf" src="docs/banner.png"></h1>
 
 **Read, change, search and clean PDF files from Python.** The API you know from
 [pypdf](https://github.com/py-pdf/pypdf), on an engine written from scratch in

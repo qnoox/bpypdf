@@ -70,8 +70,8 @@ def chart(rows: list[tuple[str, float, float]], ink: str, soft: str, bar: str) -
 
 
 def publish(rows: list[tuple[str, float, float]]) -> None:
-    (ROOT / "docs" / "speed-light.svg").write_text(chart(rows, "#191919", "#666666", "#257de0"))
-    (ROOT / "docs" / "speed-dark.svg").write_text(chart(rows, "#efefef", "#9c9c9c", "#338ced"))
+    (ROOT / "docs" / "speed-light.svg").write_text(chart(rows, "#191919", "#666666", "#b80d20"))
+    (ROOT / "docs" / "speed-dark.svg").write_text(chart(rows, "#efefef", "#9c9c9c", "#e5384a"))
     readme = ROOT / "README.md"
     before, rest = readme.read_text().split("<!-- bench -->\n")
     after = rest.split("<!-- /bench -->", 1)[1]
