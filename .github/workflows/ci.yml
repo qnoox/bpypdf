@@ -46,7 +46,7 @@ jobs:
         run: blood test core
       - name: Lint and check types
         run: |
-          pip install ruff mypy
+          pip install ruff mypy pillow
           ruff check .
           ruff format --check python tools bench
           mypy

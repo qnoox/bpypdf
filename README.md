@@ -25,7 +25,7 @@
 
 ## Install
 
-bpypdf is not on PyPI yet. Building it takes about half a minute and needs [Blood 0.0.22](https://github.com/anomalyco/blood#install):
+bpypdf is not on PyPI yet. Building it takes about a minute and needs [Blood 0.0.22](https://github.com/anomalyco/blood#install):
 
 ```sh
 git clone https://github.com/qnoox/bpypdf && cd bpypdf
