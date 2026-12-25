@@ -39,7 +39,9 @@ jobs:
           sh "$RUNNER_TEMP/install.sh" --version "$BLOOD_VERSION"
           echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
       - name: Check the engine
-        run: blood check
+        run: |
+          blood pkg fetch
+          blood check
       - name: Test the engine
         run: blood test core
       - name: Lint and check types

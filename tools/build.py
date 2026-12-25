@@ -27,6 +27,9 @@ def build(portable: bool = False) -> Path:
     # Built next to the target and moved over it, so a running process keeps its open library.
     temporary = out.with_name(f"new-{os.getpid()}.{SUFFIX}")
     env = dict(os.environ, **({"BLOOD_CPU": "generic"} if portable else {}))
+    # Gets what package.lock names, and checks its digest. It does nothing when that is already here.
+    if subprocess.run([blood, "pkg", "fetch"], cwd=ROOT, stdout=subprocess.DEVNULL, check=False).returncode:
+        raise SystemExit("Blood could not get the packages in package.lock")
     if subprocess.run([blood, "build", "bpypdf.cabi", "--emit", "cdylib", "-o", str(temporary)], cwd=ROOT, env=env, check=False).returncode:
         raise SystemExit("the Blood build failed")
     temporary.replace(out)
