@@ -1,0 +1,15 @@
+namespace bpypdf.cabi
+
+/// Changes whenever an export changes shape; the Python side refuses any other value.
+@export("bpdf_abi_version")
+pub fn c_abi_version() -> u32 { 1 }
+
+@export("bpdf_probe")
+pub fn c_probe(data: [u8], mut out: [u8]) -> i64 {
+    let s = match (try bpypdf.Doc.open(data.to_vec(), "")) {
+        .Ok(d) => "ok v=${d.version} objs=${d.objs.len()} pages=${d.pages.len()} enc=${d.encrypted} access=${d.access} warn=${d.warnings}"
+        .Err(e) => "ERR ${e.message()}"
+    }
+    let b: [u8] = s
+    std.slice.copy_bytes(mut out, b).to_i64() + 1
+}

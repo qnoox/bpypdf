@@ -1,0 +1,303 @@
+/// Stream filters. Each decoder stops at `limit` bytes of output, so no input can expand past it.
+namespace bpypdf
+
+/// `/DecodeParms`, already resolved to plain numbers.
+@derive(Copy, Eq, Show)
+pub struct Parms {
+    pub predictor: u64 = 1
+    pub colors: u64 = 1
+    pub bits: u64 = 8
+    pub columns: u64 = 1
+    pub early: bool = true
+}
+
+/// Corrupt Flate data is searched for its longest good prefix, up to this much output.
+priv const MAX_SALVAGE: u64 = 16_777_216
+
+/// The full name for a filter name or its inline-image abbreviation.
+pub fn filter_name(name: str) -> str {
+    match name {
+        "Fl" => "FlateDecode"
+        "LZW" => "LZWDecode"
+        "A85" => "ASCII85Decode"
+        "AHx" => "ASCIIHexDecode"
+        "RL" => "RunLengthDecode"
+        "DCT" => "DCTDecode"
+        "CCF" => "CCITTFaxDecode"
+        _ => name.clone()
+    }
+}
+
+/// Whether bytes in this encoding are already a finished image format rather than plain data.
+pub fn is_image_codec(name: str) -> bool {
+    name == "DCTDecode" || name == "JPXDecode" || name == "CCITTFaxDecode" || name == "JBIG2Decode"
+}
+
+pub fn decode_filter(name: str, parms: Parms, input: [u8], limit: u64) -> Vec<u8> fails { Error } {
+    match name {
+        "FlateDecode" => unpredict(parms, move inflate(input, limit)?, limit)?
+        "LZWDecode" => unpredict(parms, move decode_lzw(input, parms.early, limit)?, limit)?
+        "ASCII85Decode" => decode_ascii85(input, limit)?
+        "ASCIIHexDecode" => decode_ascii_hex(input)
+        "RunLengthDecode" => decode_run_length(input, limit)?
+        _ => fail .Unsupported("stream filter /$name")
+    }
+}
+
+priv fn too_big<T>() -> T fails { Error } { fail .Limit("a decoded stream is larger than the limit") }
+
+/// zlib data, or raw deflate where a writer forgot the header. The checksum is ignored, as every
+/// PDF reader does, and truncated or corrupt data yields the part that decodes.
+pub fn inflate(input: [u8], limit: u64) -> Vec<u8> fails { Error } {
+    let at: u64 = 0
+    while at < input.len() && at < 4 && (input[at] == '\r' || input[at] == '\n') { at += 1 }
+    if input.len() - at < 2 { return [] }
+    let zlib = (input[at] & 15) == 8 && (input[at].to_u32() * 256 + input[at + 1].to_u32()) % 31 == 0
+    let body = if zlib { input[(at + 2)..] } else { input[at..] }
+    let out: Vec<u8> = []
+    let options = std.compress.deflate.Options { max_out: limit, max_blocks: std.u64.MAX, size_hint: std.num.min(body.len() * 4, 1_048_576) }
+    let done = try { let _ = std.compress.deflate.inflate_into(body, options, mut out)?; true } catch {
+        std.compress.deflate.Error.OutputTooLarge => return too_big()?
+        _ => false
+    }
+    if done { return out }
+    salvage(body, limit)?
+}
+
+/// The longest output that decodes before `input` ends or breaks.
+priv fn salvage(input: [u8], limit: u64) -> Vec<u8> fails { Error } {
+    let cap = std.num.min(limit, MAX_SALVAGE)
+    if good_prefix(input, cap) is .Some(all) { return all }
+    let good: u64 = 0
+    let bad = 1u64
+    while bad < cap && good_prefix(input, bad).is_some() { good = bad; bad = bad * 2 }
+    bad = std.num.min(bad, cap)
+    while bad - good > 1 {
+        let mid = good + (bad - good) / 2
+        if good_prefix(input, mid).is_some() { good = mid } else { bad = mid }
+    }
+    good_prefix(input, good) ?? []
+}
+
+priv fn good_prefix(input: [u8], size: u64) -> Option<Vec<u8>> {
+    let out: Vec<u8> = []
+    let options = std.compress.deflate.Options { max_out: size, max_blocks: std.u64.MAX }
+    try {
+        let _ = std.compress.deflate.inflate_prefix_into(input, options, std.compress.deflate.WINDOW, mut out)?
+    } catch { _ => return .None }
+    .Some(out)
+}
+
+pub fn decode_lzw(input: [u8], early: bool, limit: u64) -> Vec<u8> fails { Error } {
+    // Entry `c` is entry `prefix[c]` followed by `last[c]`, and `size[c]` bytes long.
+    let prefix: Vec<u16> = Vec.filled(4096, 0u16)
+    let last: Vec<u8> = Vec.filled(4096, 0u8)
+    let size: Vec<u32> = Vec.filled(4096, 1u32)
+    for i in 0..256u64 { last[i] = i.to_u8() }
+    let out: Vec<u8> = []
+    let next: u64 = 258
+    let width: u64 = 9
+    let prev: u64 = 4096
+    let shift: u64 = if early { 1 } else { 0 }
+    let acc: u64 = 0
+    let have: u64 = 0
+    for b in input {
+        acc = ((acc << 8) | b.to_u64()) & 0xffff_ffff
+        have += 8
+        if have < width { continue }
+        have -= width
+        let code = (acc >> have) & ((1u64 << width) - 1)
+        if code == 257 { break }
+        if code == 256 {
+            next = 258
+            width = 9
+            prev = 4096
+            continue
+        }
+        if code > next || code == next && prev == 4096 || code >= 258 && prev == 4096 { break }
+        let fresh = code == next
+        let base = if fresh { prev } else { code }
+        let n = size[base].to_u64()
+        let total = if fresh { n + 1 } else { n }
+        if total > limit - out.len() { return too_big()? }
+        let start = out.len()
+        out.resize_u8(start + total, 0)
+        let at = start + n
+        let c = base
+        while at > start {
+            at -= 1
+            out[at] = last[c]
+            c = prefix[c].to_u64()
+        }
+        let head = out[start]
+        if fresh { out[start + n] = head }
+        if prev != 4096 && next < 4096 {
+            prefix[next] = prev.to_u16()
+            last[next] = head
+            size[next] = size[prev] + 1
+            next += 1
+        }
+        prev = code
+        if next + shift >= 2048 { width = 12 }
+        else if next + shift >= 1024 { width = 11 }
+        else if next + shift >= 512 { width = 10 }
+        else { width = 9 }
+    }
+    out
+}
+
+pub fn decode_ascii85(input: [u8], limit: u64) -> Vec<u8> fails { Error } {
+    let out: Vec<u8> = Vec.with_capacity(std.num.min(input.len(), limit))
+    let group: u64 = 0
+    let count: u64 = 0
+    let i: u64 = 0
+    if input.len() > 1 && input[0] == '<' && input[1] == '~' { i = 2 }
+    while i < input.len() {
+        let b = input[i]
+        i += 1
+        if b == '~' { break }
+        if b == 'z' && count == 0 {
+            for _ in 0..4 { out.push(0) }
+        } else if b >= '!' && b <= 'u' {
+            group = group * 85 + (b - '!').to_u64()
+            count += 1
+            if count == 5 {
+                out.push((group >> 24 & 255).to_u8())
+                out.push((group >> 16 & 255).to_u8())
+                out.push((group >> 8 & 255).to_u8())
+                out.push((group & 255).to_u8())
+                group = 0
+                count = 0
+            }
+        }
+        if out.len() > limit { return too_big()? }
+    }
+    if count > 1 {
+        for _ in count..5 { group = group * 85 + 84 }
+        for k in 0..(count - 1) { out.push((group >> (24 - k * 8) & 255).to_u8()) }
+    }
+    out
+}
+
+pub fn decode_ascii_hex(input: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(input.len() / 2 + 1)
+    let high: u8 = 255
+    for b in input {
+        if b == '>' { break }
+        let v = hex_value(b)
+        if v > 15 { continue }
+        if high > 15 { high = v } else { out.push((high << 4) | v); high = 255 }
+    }
+    if high < 16 { out.push(high << 4) }
+    out
+}
+
+pub fn decode_run_length(input: [u8], limit: u64) -> Vec<u8> fails { Error } {
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    while i < input.len() {
+        let n = input[i].to_u64()
+        i += 1
+        if n == 128 { break }
+        if n < 128 {
+            let end = std.num.min(i + n + 1, input.len())
+            out.push_bytes(input[i..end])
+            i = end
+        } else {
+            if i >= input.len() { break }
+            out.resize_u8(out.len() + 257 - n, input[i])
+            i += 1
+        }
+        if out.len() > limit { return too_big()? }
+    }
+    out
+}
+
+/// Reverses a PNG or TIFF predictor.
+pub fn unpredict(p: Parms, move data: Vec<u8>, limit: u64) -> Vec<u8> fails { Error } {
+    if p.predictor < 2 { return data }
+    if p.colors == 0 || p.colors > 64 || p.bits == 0 || p.bits > 16 || p.columns == 0 || p.columns > limit {
+        fail .Malformed("bad predictor parameters")
+    }
+    let bpp = std.num.max((p.colors * p.bits + 7) / 8, 1)
+    let row = (p.colors * p.bits * p.columns + 7) / 8
+    if p.predictor == 2 { return tiff_unpredict(p, move data, bpp, row) }
+    // Every row starts with its own filter type, whatever the predictor number says.
+    let rows = (data.len() + row) / (row + 1)
+    let out: Vec<u8> = Vec.with_capacity(data.len())
+    let zero: Vec<u8> = Vec.filled(row, 0u8)
+    let line: Vec<u8> = Vec.filled(row, 0u8)
+    for r in 0..rows {
+        let start = r * (row + 1)
+        let kind = data[start]
+        let end = std.num.min(start + 1 + row, data.len())
+        let n = end - start - 1
+        if n == 0 { break }
+        let src = data[(start + 1)..end]
+        unfilter_row(kind, src, zero.view_of(), mut line, bpp)
+        out.push_bytes(line.view_of()[..n])
+        std.mem.swap(mut zero, mut line)
+    }
+    out
+}
+
+/// One PNG row: `line = src` with filter `kind` undone against the row above.
+priv fn unfilter_row(kind: u8, src: [u8], above: [u8], mut line: Vec<u8>, bpp: u64) {
+    let n = src.len()
+    if kind == 2 {
+        for i in 0..n { line[i] = src[i].wrapping_add(above[i]) }
+    } else if kind == 1 {
+        for i in 0..n {
+            let left = if i >= bpp { line[i - bpp] } else { 0 }
+            line[i] = src[i].wrapping_add(left)
+        }
+    } else if kind == 3 {
+        for i in 0..n {
+            let left = if i >= bpp { line[i - bpp].to_u32() } else { 0 }
+            line[i] = src[i].wrapping_add(((left + above[i].to_u32()) / 2).to_u8())
+        }
+    } else if kind == 4 {
+        for i in 0..n {
+            let a = if i >= bpp { line[i - bpp].to_i32() } else { 0 }
+            let c = if i >= bpp { above[i - bpp].to_i32() } else { 0 }
+            line[i] = src[i].wrapping_add(paeth(a, above[i].to_i32(), c))
+        }
+    } else {
+        for i in 0..n { line[i] = src[i] }
+    }
+}
+
+priv fn paeth(a: i32, b: i32, c: i32) -> u8 {
+    let p = a + b - c
+    let da = if p > a { p - a } else { a - p }
+    let db = if p > b { p - b } else { b - p }
+    let dc = if p > c { p - c } else { c - p }
+    if da <= db && da <= dc { a.to_u8() } else if db <= dc { b.to_u8() } else { c.to_u8() }
+}
+
+priv fn tiff_unpredict(p: Parms, move data: Vec<u8>, bpp: u64, row: u64) -> Vec<u8> {
+    if p.bits != 8 && p.bits != 16 { return data }
+    let start: u64 = 0
+    while start < data.len() {
+        let end = std.num.min(start + row, data.len())
+        let i = start + bpp
+        if p.bits == 8 {
+            while i < end { data[i] = data[i].wrapping_add(data[i - bpp]); i += 1 }
+        } else {
+            while i + 1 < end {
+                let left = data[i - bpp].to_u32() * 256 + data[i - bpp + 1].to_u32()
+                let v = (data[i].to_u32() * 256 + data[i + 1].to_u32() + left) & 0xffff
+                data[i] = (v >> 8).to_u8()
+                data[i + 1] = (v & 255).to_u8()
+                i += 2
+            }
+        }
+        start = end
+    }
+    data
+}
+
+/// zlib-compresses `data` at `level` 1 to 9.
+pub fn deflate(data: [u8], level: u8) -> Vec<u8> {
+    std.compress.deflate.deflate_zlib_level(data, std.num.clamp(level, 1, 9))
+}

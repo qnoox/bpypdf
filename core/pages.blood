@@ -1,0 +1,35 @@
+/// The page tree.
+namespace bpypdf
+
+/// Fills `pages` with every page object in reading order.
+pub fn Doc.list_pages(mut d: Doc) {
+    let found: Vec<u32> = []
+    if d.root() is .Some(root) {
+        if ref_of(root, "Pages") is .Some(top) {
+            let seen: Vec<bool> = Vec.filled(d.index.len(), false)
+            d.walk_pages(top, 0, mut seen, mut found)
+        }
+    }
+    if found.is_empty() {
+        // No usable tree: take every page object in the file.
+        for i in 0..d.objs.len() {
+            if d.objs[i] is .Dict(x) && is_named(x, "Type", "Page") && found.len() < MAX_PAGES { found.push(d.nums[i]) }
+        }
+        if !found.is_empty() { d.warn("The page tree is damaged; pages are listed in file order") }
+    }
+    d.pages = found
+}
+
+priv fn Doc.walk_pages(d: Doc, num: u32, depth: u64, mut seen: Vec<bool>, mut out: Vec<u32>) {
+    let n = num.to_u64()
+    if depth > MAX_DEPTH || n >= seen.len() || seen[n] || out.len() >= MAX_PAGES { return }
+    seen[n] = true
+    let node = d.at(num)
+    let .Some(x) = as_dict(node) else { return }
+    match d.get(x, "Kids") {
+        .Array(kids) => {
+            for k in kids { if k is .Ref { num, .. } { d.walk_pages(num, depth + 1, mut seen, mut out) } }
+        }
+        _ => if d.get_name(x, "Type") != "Pages" { out.push(num) }
+    }
+}

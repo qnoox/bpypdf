@@ -1,0 +1,67 @@
+namespace bpypdf
+
+priv fn parsed(s: str) -> str { 
+    let out = std.bytes.Bytes.new()
+    match (try parse_value(s)) {
+        .Ok(v) => { write_value(mut out, v); std.text.from_utf8_lossy(out.view_of()) }
+        .Err(e) => "error: ${e.message()}"
+    }
+}
+
+test "scalars" {
+    assert parsed("true") == "true"
+    assert parsed(" null ") == "null"
+    assert parsed("-17") == "-17"
+    assert parsed("+3") == "3"
+    assert parsed(".5") == "0.5"
+    assert parsed("-.002") == "-0.002"
+    assert parsed("4.") == "4"
+    assert parsed("12 0 R") == "12 0 R"
+}
+
+test "damaged numbers read as Acrobat reads them" {
+    assert parsed("--5") == "-5"
+    assert parsed("0.00-35") == "0"
+    assert parsed("99999999999999999999999") == "999999999999999999"
+}
+
+test "names are kept in one canonical form" {
+    assert parsed("/Name") == "/Name"
+    assert parsed("/A#42") == "/AB"
+    assert parsed("/A#20B") == "/A#20B"
+    assert parsed("/#zz") == "/#23zz"
+    assert parsed("/") == "/"
+    assert std.bytes.eq(unescape_name("A#20B"), b"A B")
+    assert std.bytes.eq(unescape_name("#41"), b"A")
+    assert escape_name(b"A B/#") == "A#20B#2F#23"
+}
+
+test "strings" {
+    assert parsed("(a(b)c)") == "(a(b)c)" || parsed("(a(b)c)") == "(a\\(b\\)c)"
+    assert parse_value("(\\101\\n\\\r\nx\\)\\7)")? is .Str(s) && std.bytes.eq(s, b"A\nx)\x07")
+    assert parse_value("(a\r\nb)")? is .Str(s) && std.bytes.eq(s, b"a\nb")
+    assert parse_value("<48 65 6C6C6f7>")? is .Str(s) && std.bytes.eq(s, b"Hellop")
+    assert parse_value("(unclosed")? is .Str(s) && std.bytes.eq(s, b"unclosed")
+}
+
+test "containers" {
+    assert parsed("[1 2 /A (b) [3] <</K 1>>]") == "[1 2 /A (b) [3] <</K 1>>]"
+    assert parsed("<</A 1/B[2 0 R]/A 9>>") == "<</A 1/B [2 0 R]>>"
+    assert parsed("[1 2") == "[1 2]"
+    assert parsed("[1 > ) } 2]") == "[1 2]"
+}
+
+test "trailing text is refused" {
+    assert parsed("1 2") == "error: text after the value"
+    assert parsed("") == "error: not a PDF value"
+}
+
+test "deep nesting is a limit, not a crash" {
+    let deep = std.bytes.Bytes.new()
+    for _ in 0..100_000 { deep.push_byte('[') }
+    assert (try parse_value(deep.view_of())) is .Err(.Limit(_))
+    let junk = std.bytes.Bytes.new()
+    for _ in 0..100_000 { junk.push_byte(')') }
+    junk.push_byte('7')
+    assert parse_value(junk.view_of())? is .Int(7)
+}

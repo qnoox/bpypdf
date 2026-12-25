@@ -1,0 +1,90 @@
+/// Writes PDF values as PDF syntax.
+namespace bpypdf
+
+priv const HEX_LOW: [u8; 16] = b"0123456789abcdef"
+
+/// Writes a number without an exponent, which PDF does not allow, to at most 6 decimals.
+pub fn write_real(mut out: std.bytes.Bytes, v: f64) {
+    if v.is_nan() { out.push_byte('0'); return }
+    let x = if v < 0.0 { 0.0 - v } else { v }
+    if x > 1.0e15 { x = 1.0e15 }
+    let scaled = (x * 1_000_000.0 + 0.5).to_u64()
+    if v < 0.0 && scaled > 0 { out.push_byte('-') }
+    out.push_u64(scaled / 1_000_000)
+    let frac = scaled % 1_000_000
+    if frac == 0 { return }
+    out.push_byte('.')
+    let div: u64 = 100_000
+    while frac > 0 {
+        out.push_byte('0' + (frac / div).to_u8())
+        frac = frac % div
+        div = div / 10
+        if div == 0 { break }
+    }
+}
+
+/// Text stays readable as `(..)`; anything binary becomes `<..>`.
+pub fn write_string(mut out: std.bytes.Bytes, s: [u8]) {
+    let binary = false
+    for b in s {
+        if b < 32 && b != '\n' && b != '\r' && b != '\t' || b > 126 { binary = true; break }
+    }
+    if binary {
+        out.push_byte('<')
+        for b in s {
+            out.push_byte(HEX_LOW[(b >> 4).to_u64()])
+            out.push_byte(HEX_LOW[(b & 15).to_u64()])
+        }
+        out.push_byte('>')
+        return
+    }
+    out.push_byte('(')
+    for b in s {
+        if b == '(' || b == ')' || b == '\\' { out.push_byte('\\'); out.push_byte(b) }
+        else if b == '\r' { out.push_str("\\r") }
+        else if b == '\n' { out.push_str("\\n") }
+        else { out.push_byte(b) }
+    }
+    out.push_byte(')')
+}
+
+pub fn write_dict(mut out: std.bytes.Bytes, d: Dict) {
+    out.push_str("<<")
+    for e in d.items {
+        out.push_byte('/')
+        out.push_str(e.key)
+        out.push_byte(' ')
+        write_value(mut out, e.val)
+    }
+    out.push_str(">>")
+}
+
+/// Writes one value. A stream writes as its dictionary; its data is the caller's job.
+pub fn write_value(mut out: std.bytes.Bytes, o: Obj) {
+    match o {
+        .Null => out.push_str("null")
+        .Bool(b) => out.push_str(if b { "true" } else { "false" })
+        .Int(i) => out.push_i64(i)
+        .Real(r) => write_real(mut out, r)
+        .Name(n) => { out.push_byte('/'); out.push_str(n) }
+        .Str(s) => write_string(mut out, s)
+        .Array(xs) => {
+            out.push_byte('[')
+            let first = true
+            for x in xs {
+                if !first { out.push_byte(' ') }
+                first = false
+                write_value(mut out, x)
+            }
+            out.push_byte(']')
+        }
+        .Dict(d) => write_dict(mut out, d)
+        .Stream(s) => write_dict(mut out, s.dict)
+        .Ref { num, gen } => {
+            out.push_u64(num.to_u64())
+            out.push_byte(' ')
+            out.push_u64(gen.to_u64())
+            out.push_str(" R")
+        }
+    }
+}

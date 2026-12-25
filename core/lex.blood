@@ -1,0 +1,398 @@
+/// Tokenizer and value parser, shared by files, object streams and content streams.
+///
+/// It is forgiving on purpose: real files hold broken numbers, bad escapes and stray keywords. Only
+/// running out of depth is an error; everything else yields the closest sensible value.
+namespace bpypdf
+
+// 0 = regular, 1 = white space, 2 = delimiter.
+priv const CLASS: [u8; 256] = [
+    1, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 0, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    1, 0, 0, 0, 0, 2, 0, 0, 2, 2, 0, 0, 0, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2, 0, 2, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2, 0, 2, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2, 0, 2, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+]
+
+priv const HEX_UP: [u8; 16] = b"0123456789ABCDEF"
+
+@inline
+pub fn is_space(b: u8) -> bool { CLASS[b.to_u64()] == 1 }
+
+@inline
+pub fn is_regular(b: u8) -> bool { CLASS[b.to_u64()] == 0 }
+
+@inline
+pub fn is_digit(b: u8) -> bool { b >= '0' && b <= '9' }
+
+/// The value of a hex digit, or 255.
+@inline
+pub fn hex_value(b: u8) -> u8 {
+    if b >= '0' && b <= '9' { b - '0' }
+    else if b >= 'a' && b <= 'f' { b - 'a' + 10 }
+    else if b >= 'A' && b <= 'F' { b - 'A' + 10 }
+    else { 255 }
+}
+
+/// The first position at or after `from` that is neither white space nor in a comment.
+pub fn skip_space(src: [u8], from: u64) -> u64 {
+    let p = from
+    let n = src.len()
+    while p < n {
+        let b = src[p]
+        if is_space(b) {
+            p += 1
+        } else if b == '%' {
+            while p < n && src[p] != '\n' && src[p] != '\r' { p += 1 }
+        } else {
+            break
+        }
+    }
+    p
+}
+
+/// Whether `word` is at `at` and ends there.
+pub fn at_word(src: [u8], at: u64, word: [u8]) -> bool {
+    let n = src.len()
+    if at > n || word.len() > n - at { return false }
+    let end = at + word.len()
+    std.bytes.eq(src[at..end], word) && (end == n || !is_regular(src[end]))
+}
+
+/// One token of input. `Word` is an operator or keyword, as offsets into the source.
+pub enum Token {
+    Value(Obj)
+    Word { start: u64, end: u64 }
+    ArrayEnd
+    DictEnd
+    End
+}
+
+/// Reads an unsigned decimal at `p`, or `.None` without moving when there is no digit there.
+pub fn read_uint(src: [u8], mut p: u64) -> Option<u64> {
+    let n = src.len()
+    let i = p
+    let acc: u64 = 0
+    while i < n && is_digit(src[i]) {
+        if acc < 1_000_000_000_000_000_000 { acc = acc * 10 + (src[i] - '0').to_u64() }
+        i += 1
+    }
+    if i == p { return .None }
+    p = i
+    .Some(acc)
+}
+
+/// `N G R` or `N G obj`: the two numbers and where the word ends, when `word` follows them.
+pub fn read_pair(src: [u8], at: u64, word: [u8]) -> Option<(u64, u64, u64)> {
+    let n = src.len()
+    let p = at
+    let .Some(num) = read_uint(src, mut p) else { return .None }
+    let gap = p
+    while p < n && is_space(src[p]) { p += 1 }
+    if p == gap { return .None }
+    let .Some(gen) = read_uint(src, mut p) else { return .None }
+    while p < n && is_space(src[p]) { p += 1 }
+    if word.len() > n - p { return .None }
+    let end = p + word.len()
+    if !std.bytes.eq(src[p..end], word) { return .None }
+    .Some((num, gen, end))
+}
+
+/// Reads the next token. `refs` is true in files, where `1 0 R` is one value, and false in
+/// content streams, where `R` would be an operator.
+pub fn next_token(src: [u8], mut p: u64, depth: u64, refs: bool) -> Token fails { Error } {
+    p = skip_space(src, p)
+    let n = src.len()
+    if p >= n { return .End }
+    let b = src[p]
+    if is_digit(b) || b == '-' || b == '+' || b == '.' {
+        if refs && is_digit(b) {
+            if read_pair(src, p, b"R") is .Some(r) {
+                let (num, gen, end) = r
+                if end == n || !is_regular(src[end]) {
+                    p = end
+                    if num == 0 || num > MAX_OBJ_NUM || gen > 65535 { return .Value(.Null) }
+                    return .Value(Obj.Ref { num: num.to_u32(), gen: gen.to_u32() })
+                }
+            }
+        }
+        return .Value(read_number(src, mut p))
+    }
+    if b == '/' { return .Value(.Name(read_name(src, mut p))) }
+    if b == '(' { return .Value(.Str(read_literal(src, mut p))) }
+    if b == '[' {
+        if depth >= MAX_DEPTH { fail .Limit("values are nested too deeply") }
+        p += 1
+        let items: Vec<Obj> = []
+        while true {
+            match move next_token(src, mut p, depth + 1, refs)? {
+                .Value(v) => items.push(move v)
+                .ArrayEnd | .End => break
+                .DictEnd => {}
+                .Word { start, end } => {
+                    if refs && ends_object(src[start..end]) { p = start; break }
+                }
+            }
+        }
+        return .Value(.Array(move items))
+    }
+    if b == ']' { p += 1; return .ArrayEnd }
+    if b == '<' {
+        if p + 1 < n && src[p + 1] == '<' {
+            if depth >= MAX_DEPTH { fail .Limit("values are nested too deeply") }
+            p += 2
+            return .Value(.Dict(read_dict(src, mut p, depth + 1, refs)?))
+        }
+        return .Value(.Str(read_hex(src, mut p)))
+    }
+    if b == '>' {
+        if p + 1 < n && src[p + 1] == '>' { p += 2; return .DictEnd }
+        p += 1
+        return next_after_junk(src, mut p, depth, refs)?
+    }
+    if b == ')' || b == '{' || b == '}' {
+        p += 1
+        return next_after_junk(src, mut p, depth, refs)?
+    }
+    let start = p
+    while p < n && is_regular(src[p]) { p += 1 }
+    let word = src[start..p]
+    if std.bytes.eq(word, b"true") { return .Value(.Bool(true)) }
+    if std.bytes.eq(word, b"false") { return .Value(.Bool(false)) }
+    if std.bytes.eq(word, b"null") { return .Value(.Null) }
+    .Word { start, end: p }
+}
+
+/// Skips a run of stray closers in a loop, so a file full of them cannot recurse.
+priv fn next_after_junk(src: [u8], mut p: u64, depth: u64, refs: bool) -> Token fails { Error } {
+    let n = src.len()
+    while true {
+        p = skip_space(src, p)
+        if p >= n { return .End }
+        let b = src[p]
+        if b == ')' || b == '{' || b == '}' { p += 1; continue }
+        if b == '>' && !(p + 1 < n && src[p + 1] == '>') { p += 1; continue }
+        break
+    }
+    next_token(src, mut p, depth, refs)?
+}
+
+priv fn ends_object(word: [u8]) -> bool {
+    std.bytes.eq(word, b"endobj") || std.bytes.eq(word, b"stream") || std.bytes.eq(word, b"obj")
+}
+
+/// Reads entries up to and including `>>`. The first of two equal keys wins, as in pypdf.
+priv fn read_dict(src: [u8], mut p: u64, depth: u64, refs: bool) -> Dict fails { Error } {
+    let d = Dict.new()
+    while true {
+        let key = match move next_token(src, mut p, depth, refs)? {
+            .Value(.Name(k)) => k
+            .DictEnd | .End => break
+            .Word { start, end } => {
+                if refs && ends_object(src[start..end]) { p = start; break }
+                continue
+            }
+            _ => continue
+        }
+        let before = skip_space(src, p)
+        match move next_token(src, mut p, depth, refs)? {
+            .Value(v) => if !d.has(key) { d.items.push(Entry { key: move key, val: move v }) }
+            .DictEnd | .End => break
+            .Word { start, end } => {
+                if refs && ends_object(src[start..end]) { p = before; break }
+            }
+            .ArrayEnd => {}
+        }
+    }
+    d
+}
+
+priv const POW10: [f64; 19] = [
+    1.0, 10.0, 100.0, 1000.0, 10000.0, 100000.0, 1000000.0, 10000000.0, 100000000.0, 1000000000.0,
+    10000000000.0, 100000000000.0, 1000000000000.0, 10000000000000.0, 100000000000000.0,
+    1000000000000000.0, 10000000000000000.0, 100000000000000000.0, 1000000000000000000.0,
+]
+
+/// Reads a number and always moves forward. `--5` is -5, and `0.00-35` is 0, as Acrobat reads them.
+priv fn read_number(src: [u8], mut p: u64) -> Obj {
+    let n = src.len()
+    let neg = false
+    while p < n && (src[p] == '-' || src[p] == '+') {
+        if src[p] == '-' { neg = true }
+        p += 1
+    }
+    let acc: u64 = 0
+    let digits: u64 = 0
+    let frac: u64 = 0
+    let dot = false
+    let big = false
+    while p < n {
+        let b = src[p]
+        if is_digit(b) {
+            if digits < 18 {
+                acc = acc * 10 + (b - '0').to_u64()
+                if acc > 0 { digits += 1 }
+                if dot && frac < 18 { frac += 1 }
+            } else if !dot {
+                big = true
+            }
+            p += 1
+        } else if b == '.' && !dot {
+            dot = true
+            p += 1
+        } else {
+            break
+        }
+    }
+    // Swallow the rest of a damaged number, such as the `-35` of `0.00-35`.
+    while p < n && (src[p] == '-' || src[p] == '.' || is_digit(src[p])) { p += 1 }
+    if big { return .Int(if neg { -999_999_999_999_999_999 } else { 999_999_999_999_999_999 }) }
+    if dot {
+        let v = acc.to_f64() / POW10[frac]
+        return .Real(if neg { 0.0 - v } else { v })
+    }
+    .Int(if neg { 0 - acc.to_i64() } else { acc.to_i64() })
+}
+
+priv fn push_name_byte(mut out: str, b: u8) {
+    if b > 32 && b < 127 && b != '#' && is_regular(b) {
+        out.push_byte(b)
+    } else {
+        out.push_byte('#')
+        out.push_byte(HEX_UP[(b >> 4).to_u64()])
+        out.push_byte(HEX_UP[(b & 15).to_u64()])
+    }
+}
+
+/// The canonical escaped form of raw name bytes. See [`Obj`].
+pub fn escape_name(raw: [u8]) -> str {
+    let out = ""
+    for b in raw { push_name_byte(mut out, b) }
+    out
+}
+
+/// The raw bytes of a canonical name.
+pub fn unescape_name(name: str) -> Vec<u8> {
+    let src: [u8] = name
+    let out: Vec<u8> = Vec.with_capacity(src.len())
+    let i: u64 = 0
+    while i < src.len() {
+        if src[i] == '#' && i + 2 < src.len() && hex_value(src[i + 1]) < 16 && hex_value(src[i + 2]) < 16 {
+            out.push((hex_value(src[i + 1]) << 4) | hex_value(src[i + 2]))
+            i += 3
+        } else {
+            out.push(src[i])
+            i += 1
+        }
+    }
+    out
+}
+
+priv fn read_name(src: [u8], mut p: u64) -> str {
+    let n = src.len()
+    p += 1
+    let start = p
+    let plain = true
+    while p < n && is_regular(src[p]) {
+        if src[p] == '#' || src[p] < 33 || src[p] > 126 { plain = false }
+        p += 1
+    }
+    if plain { return std.text.from_utf8_lossy(src[start..p]) }
+    let out = ""
+    let i = start
+    while i < p {
+        if src[i] == '#' && i + 2 < p && hex_value(src[i + 1]) < 16 && hex_value(src[i + 2]) < 16 {
+            push_name_byte(mut out, (hex_value(src[i + 1]) << 4) | hex_value(src[i + 2]))
+            i += 3
+        } else {
+            push_name_byte(mut out, src[i])
+            i += 1
+        }
+    }
+    out
+}
+
+priv fn read_literal(src: [u8], mut p: u64) -> Vec<u8> {
+    let n = src.len()
+    p += 1
+    let out: Vec<u8> = []
+    let depth: u64 = 1
+    while p < n {
+        let b = src[p]
+        p += 1
+        if b == '(' {
+            depth += 1
+            out.push(b)
+        } else if b == ')' {
+            depth -= 1
+            if depth == 0 { break }
+            out.push(b)
+        } else if b == '\r' {
+            if p < n && src[p] == '\n' { p += 1 }
+            out.push('\n')
+        } else if b != '\\' {
+            out.push(b)
+        } else {
+            if p >= n { break }
+            let e = src[p]
+            p += 1
+            if e == 'n' { out.push('\n') }
+            else if e == 'r' { out.push('\r') }
+            else if e == 't' { out.push('\t') }
+            else if e == 'b' { out.push(8) }
+            else if e == 'f' { out.push(12) }
+            else if e == '\n' {}
+            else if e == '\r' { if p < n && src[p] == '\n' { p += 1 } }
+            else if e >= '0' && e <= '7' {
+                let v: u32 = (e - '0').to_u32()
+                for _ in 0..2 {
+                    if p < n && src[p] >= '0' && src[p] <= '7' {
+                        v = v * 8 + (src[p] - '0').to_u32()
+                        p += 1
+                    } else {
+                        break
+                    }
+                }
+                out.push((v & 255).to_u8())
+            }
+            else { out.push(e) }
+        }
+    }
+    out
+}
+
+priv fn read_hex(src: [u8], mut p: u64) -> Vec<u8> {
+    let n = src.len()
+    p += 1
+    let out: Vec<u8> = []
+    let high: u8 = 255
+    while p < n {
+        let b = src[p]
+        p += 1
+        if b == '>' { break }
+        let v = hex_value(b)
+        if v > 15 { continue }
+        if high > 15 {
+            high = v
+        } else {
+            out.push((high << 4) | v)
+            high = 255
+        }
+    }
+    if high < 16 { out.push(high << 4) }
+    out
+}
+
+/// Parses exactly one value, for values that arrive from the API as PDF syntax.
+pub fn parse_value(src: [u8]) -> Obj fails { Error } {
+    let p: u64 = 0
+    match move next_token(src, mut p, 0, true)? {
+        .Value(v) => {
+            if skip_space(src, p) < src.len() { fail .Argument("text after the value") }
+            v
+        }
+        _ => fail .Argument("not a PDF value")
+    }
+}

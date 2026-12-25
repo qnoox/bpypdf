@@ -1,0 +1,119 @@
+/// Object model: errors, safety limits, PDF values and the in-memory document.
+namespace bpypdf
+
+/// Nesting of arrays, dictionaries, form XObjects and page tree nodes.
+pub const MAX_DEPTH: u64 = 96
+/// Highest object number accepted (the limit PDF 1.7 Annex C gives for a conforming reader).
+pub const MAX_OBJ_NUM: u64 = 8_388_607
+/// Largest output of one decoded stream.
+pub const MAX_STREAM: u64 = 268_435_456
+/// Largest total output of all streams decoded while one file is opened.
+pub const MAX_OPEN_DECODE: u64 = 1_073_741_824
+/// Largest text returned for one page.
+pub const MAX_PAGE_TEXT: u64 = 67_108_864
+/// Content stream operators run for one page, form XObjects included.
+pub const MAX_PAGE_OPS: u64 = 20_000_000
+/// Page objects in one document.
+pub const MAX_PAGES: u64 = 1_000_000
+pub const MAX_WARNINGS: u64 = 200
+
+@derive(Eq, Show)
+pub enum Error {
+    /// The input is not a PDF, or nothing usable is left in it.
+    NotPdf(str)
+    /// A structure is damaged and could not be repaired.
+    Malformed(str)
+    /// A safety limit stopped the operation.
+    Limit(str)
+    /// The document is encrypted and no correct password was given.
+    Locked
+    /// Valid PDF that this version does not handle.
+    Unsupported(str)
+    /// The caller passed a wrong argument.
+    Argument(str)
+}
+
+pub fn Error.message(e: Error) -> str {
+    match e {
+        .NotPdf(m) => m.clone()
+        .Malformed(m) => m.clone()
+        .Limit(m) => m.clone()
+        .Locked => "File has not been decrypted"
+        .Unsupported(m) => m.clone()
+        .Argument(m) => m.clone()
+    }
+}
+
+/// Where the raw (still encoded) bytes of a stream are.
+pub enum Data {
+    /// In `Doc.data`.
+    Span { off: u64, len: u64 }
+    /// In `Doc.data`, encrypted with the key for this object number and generation.
+    Sealed { off: u64, len: u64, num: u32, gen: u32 }
+    Owned(Vec<u8>)
+}
+
+pub struct Stream {
+    pub dict: Dict
+    pub data: Data
+}
+
+pub struct Entry {
+    pub key: str
+    pub val: Obj
+}
+
+/// A dictionary in file order. PDF dictionaries are small, so a scan beats hashing and cannot be
+/// attacked with colliding keys.
+pub struct Dict { pub items: Vec<Entry> }
+
+/// A PDF value. A name is kept in its canonical escaped form without the slash: printable ASCII,
+/// with every other byte written as `#XX`. So it is always valid text, compares with `==`, and
+/// is written back unchanged.
+pub enum Obj {
+    Null
+    Bool(bool)
+    Int(i64)
+    Real(f64)
+    Name(str)
+    Str(Vec<u8>)
+    Array(Vec<Obj>)
+    Dict(Dict)
+    Stream(Stream)
+    Ref { num: u32, gen: u32 }
+}
+
+pub fn Dict.new() -> Dict { Dict { items: [] } }
+pub fn Dict.len(d: Dict) -> u64 { d.items.len() }
+
+priv fn Dict.find(d: Dict, key: str) -> Option<u64> {
+    for i in 0..d.items.len() {
+        if d.items[i].key == key { return .Some(i) }
+    }
+    .None
+}
+
+pub fn Dict.has(d: Dict, key: str) -> bool { d.find(key).is_some() }
+
+pub fn Dict.get(d: Dict, key: str) -> Option<view Obj> from { d } {
+    for i in 0..d.items.len() {
+        if d.items[i].key == key { return .Some(d.items[i].val) }
+    }
+    .None
+}
+
+pub fn Dict.set(mut d: Dict, key: str, move val: Obj) {
+    if d.find(key) is .Some(i) {
+        d.items[i].val = move val
+    } else {
+        d.items.push(Entry { key: key.clone(), val: move val })
+    }
+}
+
+pub fn Dict.remove(mut d: Dict, key: str) -> bool {
+    if d.find(key) is .Some(i) {
+        let _ = d.items.remove(i) ?? return false
+        return true
+    }
+    false
+}

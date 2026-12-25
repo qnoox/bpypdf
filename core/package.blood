@@ -1,0 +1,8 @@
+/// The bpypdf engine. `caps: []` and no `ffi`: the compiler refuses any file, network, process,
+/// clock or random access in this package, and any raw pointer.
+Package {
+    name: "bpypdf"
+    src: "."
+    caps: []
+    test_deps: [Dep { name: "verify", source: .Blood }]
+}

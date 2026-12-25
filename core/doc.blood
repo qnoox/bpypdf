@@ -1,0 +1,243 @@
+/// The document: every object, found by number, plus read access that follows references.
+///
+/// All objects are parsed when the file opens, so later reads change nothing. Stream data stays
+/// encoded in `data` until it is asked for.
+namespace bpypdf
+
+pub struct Doc {
+    pub data: Vec<u8>
+    /// Objects, with their number and generation at the same position.
+    pub objs: Vec<Obj>
+    pub nums: Vec<u32>
+    pub gens: Vec<u32>
+    /// Object number to position in `objs`, plus one. Zero means there is no such object.
+    pub index: Vec<u32>
+    pub trailer: Dict
+    /// Header version, such as `1.7`.
+    pub version: str
+    pub warnings: Vec<str>
+    pub encrypted: bool
+    pub handler: Option<Handler>
+    pub key: Vec<u8>
+    pub access: Access
+    /// Object numbers of the pages, in order.
+    pub pages: Vec<u32>
+    priv nil: Obj
+    /// Locations still to load, while the document waits for its password.
+    priv waiting: Vec<Located>
+    priv rebuilt: bool
+    /// Bytes parsed so far, against `budget`. Overlapping objects would otherwise cost n * n.
+    priv work: u64
+    priv budget: u64
+}
+
+@derive(Copy)
+priv enum Place { Free, At(u64), In { stream: u32, slot: u32 } }
+
+@derive(Copy)
+priv struct Located { num: u32, gen: u32, place: Place }
+
+/// A decoded stream. `codec` names the image format the bytes are still in, or is empty.
+pub struct Decoded { pub bytes: Vec<u8>, pub codec: str }
+
+pub fn Doc.empty() -> Doc {
+    Doc {
+        data: [], objs: [], nums: [], gens: [], index: [0], trailer: Dict.new(), version: "1.7", warnings: [],
+        encrypted: false, handler: .None, key: [], access: .None, pages: [], nil: .Null, waiting: [],
+        rebuilt: false, work: 0, budget: 0,
+    }
+}
+
+// ---- Reading ---------------------------------------------------------------------------------
+
+pub fn Doc.slot(d: Doc, num: u32) -> Option<u64> {
+    let n = num.to_u64()
+    if n >= d.index.len() || d.index[n] == 0 { return .None }
+    .Some(d.index[n].to_u64() - 1)
+}
+
+/// Object `num`, or null.
+pub fn Doc.at(d: Doc, num: u32) -> view Obj from { d } {
+    if d.slot(num) is .Some(i) { return d.objs[i] }
+    d.nil
+}
+
+/// Follows references until it reaches a value. A reference loop reads as null.
+pub fn Doc.resolve(d: Doc, o: Obj) -> view Obj from { d, o } {
+    let .Ref { num, .. } = o else { return o }
+    let next = num
+    for _ in 0..32 {
+        let v = d.at(next)
+        let .Ref { num, .. } = v else { return v }
+        next = num
+    }
+    d.nil
+}
+
+/// The resolved value of `key`, or null.
+pub fn Doc.get(d: Doc, dict: Dict, key: str) -> view Obj from { d, dict } {
+    if dict.get(key) is .Some(v) { return d.resolve(v) }
+    d.nil
+}
+
+pub fn Doc.get_dict(d: Doc, dict: Dict, key: str) -> Option<view Dict> from { d, dict } { as_dict(d.get(dict, key)) }
+pub fn Doc.get_int(d: Doc, dict: Dict, key: str) -> Option<i64> { as_int(d.get(dict, key)) }
+pub fn Doc.get_name(d: Doc, dict: Dict, key: str) -> str { 
+    if d.get(dict, key) is .Name(n) { n.clone() } else { "" }
+}
+
+/// A dictionary, or the dictionary of a stream.
+pub fn as_dict(o: Obj) -> Option<view Dict> from { o } {
+    match o {
+        .Dict(d) => .Some(d)
+        .Stream(s) => .Some(s.dict)
+        _ => .None
+    }
+}
+
+pub fn as_int(o: Obj) -> Option<i64> {
+    match o {
+        .Int(i) => .Some(i)
+        .Real(r) => .Some(r.to_i64())
+        _ => .None
+    }
+}
+
+pub fn as_num(o: Obj) -> Option<f64> {
+    match o {
+        .Int(i) => .Some(i.to_f64())
+        .Real(r) => .Some(r)
+        _ => .None
+    }
+}
+
+pub fn Doc.root(d: Doc) -> Option<view Dict> from { d } { d.get_dict(d.trailer, "Root") }
+
+/// The object number a reference in `dict` points to.
+pub fn ref_of(dict: Dict, key: str) -> Option<u32> {
+    if dict.get(key) is .Some(v) && v is .Ref { num, .. } { .Some(num) } else { .None }
+}
+
+pub fn Doc.need_open(d: Doc) fails { Error } { if d.encrypted && d.access is .None { fail .Locked } }
+
+pub fn Doc.warn(mut d: Doc, msg: str) { if d.warnings.len() < MAX_WARNINGS { d.warnings.push(msg.clone()) } }
+
+// ---- Changing --------------------------------------------------------------------------------
+
+/// Adds an object under the next free number.
+pub fn Doc.add(mut d: Doc, move o: Obj) -> u32 fails { Error } {
+    let num = d.index.len()
+    if num > MAX_OBJ_NUM { fail .Limit("too many objects") }
+    d.objs.push(move o)
+    d.nums.push(num.to_u32())
+    d.gens.push(0)
+    d.index.push(d.objs.len().to_u32())
+    num.to_u32()
+}
+
+/// Replaces object `num`, which must exist.
+pub fn Doc.put(mut d: Doc, num: u32, move o: Obj) fails { Error } {
+    let .Some(i) = d.slot(num) else { fail .Argument("no object $num") }
+    d.objs[i] = move o
+}
+
+/// Runs `f` on the dictionary of object `num`; false when it has none.
+pub fn Doc.edit(mut d: Doc, num: u32, f: (mut Dict) -> ()) -> bool {
+    let .Some(i) = d.slot(num) else { return false }
+    match move std.mem.replace(mut d.objs[i], .Null) {
+        .Dict(x) => { let y = move x; f(mut y); d.objs[i] = .Dict(move y); true }
+        .Stream(s) => { let y = move s; f(mut y.dict); d.objs[i] = .Stream(move y); true }
+        other => { d.objs[i] = move other; false }
+    }
+}
+
+pub fn Doc.set_key(mut d: Doc, num: u32, key: str, move val: Obj) -> bool {
+    let .Some(i) = d.slot(num) else { return false }
+    match move std.mem.replace(mut d.objs[i], .Null) {
+        .Dict(x) => { let y = move x; y.set(key, move val); d.objs[i] = .Dict(move y); true }
+        .Stream(s) => { let y = move s; y.dict.set(key, move val); d.objs[i] = .Stream(move y); true }
+        other => { d.objs[i] = move other; false }
+    }
+}
+
+pub fn Doc.drop_key(mut d: Doc, num: u32, key: str) -> bool {
+    let gone = false
+    let _ = d.edit(num) { mut x => gone = x.remove(key) }
+    gone
+}
+
+// ---- Streams ---------------------------------------------------------------------------------
+
+/// The stream's bytes as stored, after decryption and before any filter.
+pub fn Doc.raw(d: Doc, s: Stream) -> Vec<u8> {
+    match s.data {
+        .Span { off, len } => d.data.view_of()[off..(off + len)].to_vec()
+        .Sealed { off, len, num, gen } => d.unseal(d.data.view_of()[off..(off + len)], num, gen)
+        .Owned(v) => v.clone()
+    }
+}
+
+priv fn Doc.unseal(d: Doc, bytes: [u8], num: u32, gen: u32) -> Vec<u8> {
+    if d.handler is .Some(h) { h.decrypt(d.key, h.streams, num, gen, bytes) } else { bytes.to_vec() }
+}
+
+priv fn Doc.parms(d: Doc, o: Obj) -> Parms {
+    let .Some(x) = as_dict(o) else { return Parms {} }
+    Parms {
+        predictor: d.parm(x, "Predictor", 1), colors: d.parm(x, "Colors", 1), bits: d.parm(x, "BitsPerComponent", 8),
+        columns: d.parm(x, "Columns", 1), early: d.parm(x, "EarlyChange", 1) != 0,
+    }
+}
+
+priv fn Doc.parm(d: Doc, x: Dict, key: str, default: u64) -> u64 {
+    let v = d.get_int(x, key) ?? return default
+    if v < 0 { 0 } else { v.to_u64() }
+}
+
+/// The filter names of a stream, full names, in the order they are undone.
+pub fn Doc.filters(d: Doc, dict: Dict) -> Vec<str> {
+    let f = d.get(dict, if dict.has("Filter") { "Filter" } else { "F" })
+    match f {
+        .Name(n) => [filter_name(n.clone())]
+        .Array(xs) => {
+            let out: Vec<str> = []
+            for x in xs { if d.resolve(x) is .Name(n) && out.len() < 16 { out.push(filter_name(n.clone())) } }
+            out
+        }
+        _ => []
+    }
+}
+
+/// Undoes the stream's filters, stopping early at an image format.
+pub fn Doc.decode(d: Doc, s: Stream, limit: u64) -> Decoded fails { Error } {
+    match s.data {
+        .Span { off, len } => d.run_filters(s.dict, d.data.view_of()[off..(off + len)], limit)?
+        .Sealed { off, len, num, gen } => d.run_filters(s.dict, d.unseal(d.data.view_of()[off..(off + len)], num, gen), limit)?
+        .Owned(v) => d.run_filters(s.dict, v, limit)?
+    }
+}
+
+priv fn Doc.run_filters(d: Doc, dict: Dict, input: [u8], limit: u64) -> Decoded fails { Error } {
+    let names = d.filters(dict)
+    if names.is_empty() { return Decoded { bytes: input.to_vec(), codec: "" } }
+    let pkey = if dict.has("DecodeParms") { "DecodeParms" } else { "DP" }
+    let all = d.get(dict, pkey)
+    let cur: Vec<u8> = []
+    for i in 0..names.len() {
+        let name = names[i]
+        if name == "Crypt" {
+            if i == 0 { cur = input.to_vec() }
+            continue
+        }
+        if is_image_codec(name) {
+            if i == 0 { cur = input.to_vec() }
+            return Decoded { bytes: cur, codec: name.clone() }
+        }
+        let parms = match all {
+            .Array(xs) => if i < xs.len() { d.parms(d.resolve(xs[i])) } else { Parms {} }
+            _ => if i == 0 { d.parms(all) } else { Parms {} }
+        }
+        cur = if i == 0 { decode_filter(name, parms, input, limit)? } else { decode_filter(name, parms, cur, limit)? }
+    }
+    Decoded { bytes: cur, codec: "" }
+}

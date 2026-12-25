@@ -1,0 +1,8 @@
+/// C ABI over the engine. Exports only: every function forwards to `bpypdf`.
+Package {
+    name: "bpypdf.cabi"
+    src: "."
+    caps: []
+    deps: [Dep { name: "bpypdf", caps: [] }]
+    ffi: Ffi { symbols: ["bpdf_*"] }
+}
