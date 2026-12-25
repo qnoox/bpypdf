@@ -15,7 +15,7 @@ pypdf is the default pure-Python PDF library. Its API is good. Three things hold
 A Python package, `bpypdf`, with pypdf's API shape and an engine written in Blood.
 
 ```python
-from bpypdf import PdfReader, PdfWriter   # was: from pypdf import ...
+from bpypdf import PdfReader, PdfWriter  # was: from pypdf import ...
 ```
 
 ### Goals
@@ -106,7 +106,8 @@ memory exhaustion.
 | Deep nesting, reference cycles | Depth limit and visited sets everywhere the object graph is walked |
 | Huge declared sizes | Allocation follows the actual input size, never a number in the file |
 | Weak encryption by default | AES-256 is the default; RC4 cannot be written |
-| Active content | `audit()` reports it, `sanitize()` removes it |
+| Active content | `audit()` reports it, `sanitize()` removes it. Links pass only when their scheme is known to be harmless |
+| Hostile names and text | Image names are safe as file names; the command line tool filters control codes and never replaces links or devices |
 
 **Residual risk, stated plainly.** Blood is pre-alpha, its ownership checker has known gaps and its
 cryptography is unaudited. bpypdf reduces risk. It is not a sandbox. For hostile files, also run it in a

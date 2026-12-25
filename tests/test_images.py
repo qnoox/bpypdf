@@ -109,3 +109,18 @@ def test_broken_images(rest, size):
             raise
         except errors.PyPdfError:
             pass
+
+
+def test_a_pdf_cannot_put_a_path_in_an_image_name(tmp_path):
+    for name in ("/a#2F..#2F..#2Fevil", "/..#5C..#5Cevil", "/#2Fetc#2Fevil", "/#2E#2E", "/a#00#0A#1Bb", "/" + "x" * 5000):
+        r = PdfReader(
+            pages(
+                "",
+                page=f"/Resources<</XObject<<{name} 50 0 R>>>>",
+                more={50: obj(b"abc", **head(1, 1, "/ColorSpace/DeviceRGB/BitsPerComponent 8"))},
+            )
+        )
+        (image,) = r.pages[0].images
+        assert not set(image.name) & set("/\\:\0\n\x1b") and not image.name.startswith(".") and len(image.name) < 120
+        (tmp_path / image.name).write_bytes(image.data)
+        assert (tmp_path / image.name).parent == tmp_path

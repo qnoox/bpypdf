@@ -6,6 +6,9 @@ __pycache__/
 *.egg-info/
 .venv/
 .pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.env
 tests/corpus/
 build/
 dist/

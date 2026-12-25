@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import io
 import math
+import re
 from collections.abc import Iterable, Iterator, Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, overload
@@ -129,7 +130,9 @@ class ImageFile:
 
     @property
     def name(self) -> str:
-        return f"{self._name}.{self.extension}"
+        """The name in the PDF and the extension. It is safe as a file name: a PDF cannot put a path in it."""
+        stem = re.sub(r"[^\w.+-]+", "_", self._name)[:100].strip(".")
+        return f"{stem or 'image'}.{self.extension}"
 
     @property
     def indirect_reference(self) -> IndirectObject | None:

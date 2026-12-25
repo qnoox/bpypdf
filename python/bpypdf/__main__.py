@@ -7,7 +7,9 @@ import getpass
 import json
 import os
 import re
+import stat
 import sys
+import tempfile
 from pathlib import Path
 from typing import Any
 
@@ -48,21 +50,44 @@ def _pages(reader: PdfReader, spec: str | None) -> list[int]:
 
 def _save(writer: PdfWriter, target: str, compact: bool = True) -> None:
     data = writer.to_bytes(compact=compact)
+    path = Path(target)
     if target == "-":
         sys.stdout.buffer.write(data)
-        return
-    # Written beside the target and moved over it: a failed write never leaves half a file.
-    temporary = Path(f"{target}.{os.getpid()}.part")
+    elif path.is_symlink() or (path.exists() and not path.is_file()):
+        # Links, pipes and devices are written to, not replaced.
+        path.write_bytes(data)
+    else:
+        _replace(path, data)
+
+
+def _replace(path: Path, data: bytes) -> None:
+    """Writes beside the file and moves it over: a failed write never leaves half a file."""
+    if path.exists():
+        mode = stat.S_IMODE(path.stat().st_mode)  # A private file stays private.
+    else:
+        mask = os.umask(0)
+        os.umask(mask)
+        mode = 0o666 & ~mask
+    # The name cannot be guessed and nobody else can open the file, so it is safe in shared folders.
+    fd, temporary = tempfile.mkstemp(prefix=".bpypdf-", dir=path.parent)
     try:
-        temporary.write_bytes(data)
-        temporary.replace(target)
+        with open(fd, "wb") as f:
+            f.write(data)
+        Path(temporary).chmod(mode)
+        Path(temporary).replace(path)
     finally:
-        temporary.unlink(missing_ok=True)
+        Path(temporary).unlink(missing_ok=True)
 
 
-def _show(value: Any) -> str:
-    # Text from a PDF must not reach the terminal as control codes.
-    return re.sub(r"[\x00-\x08\x0b-\x1f\x7f-\x9f]", "\ufffd", str(value))
+def _show(value: Any, lines: bool = False) -> str:
+    """Text from a PDF without the codes that control a terminal, or fake a line of our own output."""
+    return re.sub(r"[\x00-\x08\x0e-\x1f\x7f-\x9f]" if lines else r"[\x00-\x1f\x7f-\x9f\u2028\u2029]", "\ufffd", str(value))
+
+
+def _json(value: Any, indent: int | None = None) -> None:
+    text = json.dumps(value, indent=indent, ensure_ascii=False)
+    # JSON escapes the control codes below 32 itself, but not these.
+    print(re.sub(r"[\x7f-\x9f]", lambda m: f"\\u{ord(m[0]):04x}", text))
 
 
 def info(args: argparse.Namespace) -> None:
@@ -80,7 +105,7 @@ def info(args: argparse.Namespace) -> None:
         "warnings": r.warnings,
     }
     if args.json:
-        print(json.dumps(out, indent=2, ensure_ascii=False))
+        _json(out, 2)
         return
     for key, value in out.items():
         if isinstance(value, dict):
@@ -94,13 +119,13 @@ def info(args: argparse.Namespace) -> None:
 def text(args: argparse.Namespace) -> None:
     r = _open(args.file, args)
     pages = r.extract_text("layout" if args.layout else "plain")
-    print("\f".join(pages[i] for i in _pages(r, args.pages)))
+    print("\f".join(_show(pages[i], lines=True) for i in _pages(r, args.pages)))
 
 
 def search(args: argparse.Namespace) -> int:
     hits = _open(args.file, args).search(args.query, case_sensitive=args.case_sensitive)
     if args.json:
-        print(json.dumps([{"page": h.page_number + 1, "text": h.text, "rects": h.rects} for h in hits], ensure_ascii=False))
+        _json([{"page": h.page_number + 1, "text": h.text, "rects": h.rects} for h in hits])
     else:
         for h in hits:
             x0, y0, *_ = h.rects[0] if h.rects else (0, 0)
@@ -147,7 +172,7 @@ def decrypt(args: argparse.Namespace) -> None:
 def audit(args: argparse.Namespace) -> int:
     found = _open(args.file, args).audit()
     if args.json:
-        print(json.dumps([vars(f) for f in found], indent=2, ensure_ascii=False))
+        _json([vars(f) for f in found], 2)
     for f in [] if args.json else found:
         where = f" (object {f.object_number})" if f.object_number else ""
         print(f"{f.severity:6} {f.kind}{where}{': ' if f.detail else ''}{_show(f.detail)}")

@@ -7,7 +7,7 @@ import io
 import pytest
 
 from bpypdf import PasswordType, PdfReader, PdfWriter, UserAccessPermissions, errors
-from samples import hostile, line, pages
+from samples import hostile, line, obj, pages
 
 pypdf = pytest.importorskip("pypdf")
 
@@ -135,6 +135,8 @@ def test_sanitize():
 
 def test_sanitize_links_and_metadata():
     w = PdfWriter(clone_from=hostile())
+    w.root_object["/SpiderInfo"] = {"/V": 1.0, "/C": ["http://example.com"]}
+    w.root_object["/URI"] = {"/Base": "http://example.com"}
     w.sanitize(links=True, metadata=True)
     data = w.to_bytes()
     assert b"example.com" not in data and b"Invoice" not in data and b"xmpmeta" not in data
@@ -170,3 +172,92 @@ def test_sanitize_never_drops_a_page_that_poses_as_a_script():
     data = w.to_bytes()
     assert b"evil" not in data
     assert PdfReader(data, strict=True).extract_text() == ["Still here"]
+
+
+def link(action: str) -> dict:
+    return {"page": f"/Annots[<</Subtype/Link/Rect[0 0 9 9]/A<<{action}>>>>]"}
+
+
+FILE = {50: obj(b"EVIL")}
+EVIL = {
+    "script after a harmless action": {"catalog": "/OpenAction<</S/GoTo/D[10 0 R/Fit]/Next[<</S/Named/N/NextPage/Next<</JS(EVIL)>>>>]>>"},
+    "script in a stream": {"catalog": "/OpenAction<</S/JavaScript/JS 50 0 R>>", "more": FILE},
+    "script with an indirect type": {"catalog": "/OpenAction<</S 50 0 R/JS(EVIL)>>", "more": {50: "/JavaScript"}},
+    "script in a name tree": {"catalog": "/Names<</JavaScript<</Kids[50 0 R]>>>>", "more": {50: "<</Names[(a)<</JS(EVIL)>>]>>"}},
+    "script in a bookmark": {
+        "catalog": "/Outlines 50 0 R",
+        "more": {50: "<</First 51 0 R/Last 51 0 R>>", 51: "<</Title(x)/Parent 50 0 R/A<</S/JavaScript/JS(EVIL)>>>>"},
+    },
+    "script in a 3D model": {
+        "page": "/Annots[<</Subtype/3D/Rect[0 0 9 9]/3DD 50 0 R>>]",
+        "more": {50: obj(b"u3d", Type="/3D", OnInstantiate="51 0 R"), 51: obj(b"EVIL")},
+    },
+    "program": link("/S/Launch/Win<</F(EVIL)>>"),
+    "program posing as structure": link("/Type/StructElem/S/Launch/F(EVIL)"),
+    "file on a server": link("/S/GoToR/F(//EVIL/x)/D[0/Fit]"),
+    "thread on a server": link("/S/Thread/F(//EVIL/x)/D 0"),
+    "script link": link("/S/URI/URI(JaVa\\nScript:EVIL)"),
+    "file link": link("/S/URI/URI(file:////EVIL/x)"),
+    "server link": link("/S/URI/URI(\\\\\\\\EVIL\\\\x)"),
+    "protocol handler": link("/S/URI/URI(ms-msdt:/id EVIL)"),
+    "base of links": {"catalog": "/URI<</Base(file://EVIL/)>>"},
+    "form that is sent": link("/S/SubmitForm/F(http://EVIL)"),
+    "form with scripts": {"catalog": "/AcroForm<</Fields[]/XFA 50 0 R>>", "more": FILE},
+    "attachment of the file": {"catalog": "/AF[<</F(EVIL)/EF<</F 50 0 R>>>>]", "more": FILE},
+    "attachment of a page": {"page": "/AF[<</F(EVIL)/EF<</F 50 0 R>>>>]", "more": FILE},
+    "attachment with an indirect type": {
+        "page": "/Annots[<</Subtype 51 0 R/Rect[0 0 9 9]/FS<</F(EVIL)/EF<</F 50 0 R>>>>>>]",
+        "more": {**FILE, 51: "/FileAttachment"},
+    },
+    "video": {"page": "/Annots[<</Subtype/RichMedia/Rect[0 0 9 9]/RichMediaContent<</Assets<</Names[(EVIL)50 0 R]>>>>>>]", "more": FILE},
+    "image from a server": {
+        "page": "/Resources<</Font<</F1 3 0 R>>/XObject<</X 50 0 R>>>>",
+        "more": {50: obj(b"", Subtype="/Image", Width="1", Height="1", F="(//EVIL/x.jpg)")},
+    },
+    "page from a server": {
+        "page": "/Resources<</Font<</F1 3 0 R>>/XObject<</X 50 0 R>>>>",
+        "more": {50: obj(b"", Subtype="/Form", BBox="[0 0 1 1]", Ref="<</F(//EVIL/a.pdf)/Page 0>>")},
+    },
+    "print image from a server": {
+        "page": "/Resources<</Font<</F1 3 0 R>>/XObject<</X 50 0 R>>>>",
+        "more": {50: obj(b"", Subtype="/Form", BBox="[0 0 1 1]", OPI="<</2.0<</F(//EVIL/a)>>>>")},
+    },
+    "content from the web": {"page": "/Resources<</Font<</F1 3 0 R>>/X 50 0 R>>", "more": {50: obj(b"", F="<</FS/URL/F(http://EVIL)>>")}},
+}
+
+
+@pytest.mark.parametrize("name", EVIL)
+def test_nothing_active_gets_past_the_audit_or_sanitize(name):
+    data = pages(line("Text"), **EVIL[name])
+    assert b"EVIL" in data
+    assert any(f.severity != "info" for f in PdfReader(data).audit())
+    w = PdfWriter(clone_from=data)
+    assert w.sanitize()
+    clean = w.to_bytes()
+    assert b"EVIL" not in clean
+    assert PdfReader(clean, strict=True).extract_text() == ["Text"]
+    assert PdfReader(clean).audit() == []
+
+
+@pytest.mark.parametrize("action", ["/S/Rendition/OP 0/JS(EVIL)", "/S/URI/URI(http://a.example)/JS(EVIL)"])
+def test_scripts_go_even_when_what_holds_them_may_stay(action):
+    w = PdfWriter(clone_from=pages("", **link(action)))
+    assert w.sanitize(actions=False, attachments=False, multimedia=False) == {"javascript": 1}
+    assert b"EVIL" not in w.to_bytes()
+
+
+@pytest.mark.parametrize(
+    "url",
+    ["https://a.example/x?u=javascript:1", "HTTP://a.example", "mailto:a@b.example", "tel:123", "www.a.example:8080/", "page.html#a:b"],
+)
+def test_ordinary_links_stay(url):
+    w = PdfWriter(clone_from=pages("", **link(f"/S/URI/URI({url})")))
+    assert w.sanitize() == {}
+    assert [(f.severity, f.kind, f.detail) for f in PdfReader(w.to_bytes()).audit()] == [("info", "link", url)]
+
+
+def test_audit_names_attachments():
+    w = PdfWriter()
+    w.add_blank_page(100, 100)
+    w.add_attachment("payroll.xlsm", b"x")
+    assert [(f.kind, f.detail) for f in w.audit()] == [("embedded-file", "payroll.xlsm")]

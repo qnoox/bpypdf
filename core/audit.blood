@@ -35,6 +35,27 @@ priv fn action_kind(s: str) -> Option<(str, str, u32)> {
     }
 }
 
+/// Whether a link is an ordinary one. Others can start programs, run scripts or make a computer log
+/// in to a stranger's file server, so only what is known to be harmless passes.
+priv fn is_plain_link(link: str) -> bool {
+    // Browsers skip white space and control codes, so `java\nscript:` is a script too.
+    let s: Vec<u8> = []
+    for b in std.bytes.of_str(link) { if b > ' ' && b != 127 { s.push(if b >= 'A' && b <= 'Z' { b + 32 } else { b }) } }
+    if s.len() >= 2 && (s[0] == '/' || s[0] == '\\') && (s[1] == '/' || s[1] == '\\') { return false }
+    let n: u64 = 0
+    let dot = false
+    while n < s.len() && s[n] != ':' {
+        if s[n] == '/' || s[n] == '?' || s[n] == '#' { return true }
+        if s[n] == '.' { dot = true }
+        n += 1
+    }
+    if n == s.len() { return true }
+    // `www.example.com:8080` has a port, not a scheme.
+    if dot && n + 1 < s.len() && s[n + 1] >= '0' && s[n + 1] <= '9' { return true }
+    for ok in ["http", "https", "mailto", "tel", "ftp", "ftps"] { if std.bytes.eq(s.view_of()[..n], std.bytes.of_str(ok)) { return true } }
+    false
+}
+
 /// Annotation types that carry files or players.
 priv fn annot_kind(s: str) -> Option<(str, str, u32)> {
     match s {
@@ -46,13 +67,45 @@ priv fn annot_kind(s: str) -> Option<(str, str, u32)> {
 
 /// What a dictionary is, when it is something that is reported or removed as a whole.
 priv fn Doc.risk(d: Doc, x: Dict) -> Option<(str, str, u32)> {
-    if x.get("S") is .Some(v) && d.resolve(v) is .Name(n) && (!x.has("Type") || is_named(x, "Type", "Action")) {
-        if action_kind(n) is .Some(k) { return .Some(k.clone()) }
-    }
+    // Scripts come first: other kinds of action can hold one as well.
     if x.has("JS") { return .Some(("high", "javascript", CLEAN_SCRIPTS)) }
-    if x.get("Subtype") is .Some(v) && v is .Name(n) && (x.has("Rect") || is_named(x, "Type", "Annot")) { return annot_kind(n) }
-    if is_named(x, "Type", "EmbeddedFile") { return .Some(("medium", "embedded-file", CLEAN_FILES)) }
+    if d.get(x, "S") is .Name(n) && action_kind(n) is .Some(k) && !d.is_structure(x) {
+        if k.1 == "link" && !is_plain_link(d.get_text(x, "URI")) { return .Some(("medium", "unsafe-link", CLEAN_ACTIONS)) }
+        return .Some(k.clone())
+    }
+    if d.get(x, "S") is .Name(n) && n == "Thread" && x.has("F") { return .Some(("medium", "remote-goto", CLEAN_ACTIONS)) }
+    if d.get(x, "Subtype") is .Name(n) && (x.has("Rect") || d.get_name(x, "Type") == "Annot") && annot_kind(n) is .Some(k) { return .Some(k.clone()) }
+    if x.has("EF") || d.get_name(x, "Type") == "EmbeddedFile" { return .Some(("medium", "embedded-file", CLEAN_FILES)) }
     .None
+}
+
+/// Structure elements have an `/S` too. One with the parts of an action is taken for an action.
+priv fn Doc.is_structure(d: Doc, x: Dict) -> bool {
+    if d.get_name(x, "Type") != "StructElem" { return false }
+    for key in ["F", "Win", "Mac", "Unix", "URI", "R"] { if x.has(key) { return false } }
+    true
+}
+
+/// The name of the file that a file specification stands for.
+priv fn Doc.file_name(d: Doc, o: Obj) -> str {
+    match d.resolve(o) {
+        .Str(s) => text_of(s)
+        .Dict(f) => {
+            for key in ["UF", "F", "Unix", "DOS", "Mac"] { if f.has(key) { return d.get_text(f, key) } }
+            ""
+        }
+        _ => ""
+    }
+}
+
+/// Keys of a stream that make a viewer read another file, and what they name.
+priv fn Doc.outside(d: Doc, x: Dict) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    // `/F` can also be a filter in the short form of inline images. A file is a string or a dictionary.
+    match d.get(x, "F") { .Str(_) | .Dict(_) => out.push(("F", d.file_name(d.get(x, "F")))), _ => {} }
+    if d.get_dict(x, "Ref") is .Some(r) { out.push(("Ref", d.file_name(d.get(r, "F")))) }
+    if x.has("OPI") { out.push(("OPI", "")) }
+    out
 }
 
 /// Lists active and hidden content. Looks at every object that the document uses.
@@ -69,6 +122,15 @@ pub fn Doc.audit(d: Doc) -> Vec<Finding> fails { Error } {
             out.push(Finding { severity: "medium", kind: "xfa", num, detail: "an XML form that can hold scripts" })
         }
     }
+    if d.root() is .Some(root) && d.get_dict(root, "URI") is .Some(u) && u.has("Base") {
+        let base = d.get_text(u, "Base")
+        let plain = is_plain_link(base)
+        out.push(Finding { severity: if plain { "info" } else { "medium" }, kind: if plain { "link" } else { "unsafe-link" }, num: d.root_num()?, detail: base })
+    }
+    // The name says more than the stream it belongs to.
+    let named = false
+    for f in out { if f.kind == "embedded-file" && !f.detail.is_empty() { named = true } }
+    if named { out.retain { f => f.kind != "embedded-file" || !f.detail.is_empty() } }
     if d.encrypted { out.push(Finding { severity: "info", kind: "encrypted", num: 0, detail: d.info().method }) }
     let ends = saves(d.data)
     if ends > 1 {
@@ -104,9 +166,7 @@ priv fn Doc.audit_value(d: Doc, o: Obj, num: u32, mut out: Vec<Finding>) {
         .Array(xs) => for x in xs { d.audit_value(x, num, mut out) }
         .Dict(x) => d.audit_dict(x, num, mut out)
         .Stream(s) => {
-            if s.dict.has("F") && d.get_dict(s.dict, "F").is_some() {
-                out.push(Finding { severity: "medium", kind: "external-stream", num, detail: "data is read from another file" })
-            }
+            for e in d.outside(s.dict) { out.push(Finding { severity: "medium", kind: "external-stream", num, detail: e.1.clone() }) }
             d.audit_dict(s.dict, num, mut out)
         }
         _ => {}
@@ -117,14 +177,18 @@ priv fn Doc.audit_dict(d: Doc, x: Dict, num: u32, mut out: Vec<Finding>) {
     if d.risk(x) is .Some(r) {
         let detail = match r.1 {
             "javascript" => d.script_text(x)
-            "link" => d.get_text(x, "URI")
-            "launch" | "remote-goto" | "submit-form" => {
-                match d.get(x, "F") { .Str(s) => text_of(s), .Dict(f) => d.get_text(f, "F"), _ => "" }
-            }
+            "link" | "unsafe-link" => d.get_text(x, "URI")
+            "launch" => if x.has("F") { d.file_name(d.get(x, "F")) } else { d.file_name(d.get(x, "Win")) }
+            "remote-goto" | "embedded-goto" | "submit-form" | "import-data" => d.file_name(d.get(x, "F"))
+            "embedded-file" => if x.has("EF") {
+                let name = d.file_name(.Dict(x.clone()))
+                if name.is_empty() { "unnamed" } else { name }
+            } else { "" }
             _ => ""
         }
         out.push(Finding { severity: r.0.clone(), kind: r.1.clone(), num, detail })
     }
+    if x.has("OnInstantiate") { out.push(Finding { severity: "high", kind: "javascript", num, detail: "a script in a 3D model" }) }
     if x.has("AA") { out.push(Finding { severity: "medium", kind: "trigger", num, detail: "actions that run on events" }) }
     for e in x.items { d.audit_value(e.val, num, mut out) }
 }
@@ -156,7 +220,7 @@ pub fn Doc.sanitize(mut d: Doc, what: u32) -> Vec<Removed> fails { Error } {
     for n in keep {
         while as_dict(d.at(n)) is .Some(x) && d.risk(x) is .Some(r) && (r.2 & what) != 0 {
             tally(mut counts, r.1, 1)
-            for key in ["JS", "S", "Subtype"] { let _ = d.drop_key(n, key) }
+            for key in ["JS", "S", "Subtype", "EF"] { let _ = d.drop_key(n, key) }
             let _ = d.set_key(n, "Type", .Name(if n == root { "Catalog" } else { "Page" }))
         }
     }
@@ -176,7 +240,7 @@ pub fn Doc.sanitize(mut d: Doc, what: u32) -> Vec<Removed> fails { Error } {
         }
         if d.get_dict(x, "Names") is .Some(names) {
             let y = names.to_owned()
-            for pair in [("JavaScript", "javascript", CLEAN_SCRIPTS), ("EmbeddedFiles", "embedded-file", CLEAN_FILES), ("Renditions", "multimedia", CLEAN_MEDIA)] {
+            for pair in [("JavaScript", "javascript", CLEAN_SCRIPTS), ("EmbeddedFiles", "embedded-file", CLEAN_FILES), ("Renditions", "multimedia", CLEAN_MEDIA), ("AlternatePresentations", "multimedia", CLEAN_MEDIA)] {
                 if (what & pair.2) != 0 && y.remove(pair.0) { tally(mut counts, pair.1, 1) }
             }
             let _ = d.set_key(root, "Names", .Dict(move y))
@@ -187,7 +251,17 @@ pub fn Doc.sanitize(mut d: Doc, what: u32) -> Vec<Removed> fails { Error } {
             let _ = d.set_key(root, "AcroForm", .Dict(move y))
             tally(mut counts, "xfa", 1)
         }
-        if (what & CLEAN_FILES) != 0 { for key in ["AF", "Collection"] { let _ = d.drop_key(root, key) } }
+        if d.get_dict(x, "URI") is .Some(u) && u.has("Base") {
+            let plain = is_plain_link(d.get_text(u, "Base"))
+            if (what & (if plain { CLEAN_LINKS } else { CLEAN_ACTIONS })) != 0 {
+                let _ = d.drop_key(root, "URI")
+                tally(mut counts, if plain { "link" } else { "unsafe-link" }, 1)
+            }
+        }
+        if (what & CLEAN_FILES) != 0 {
+            if d.drop_key(root, "AF") { tally(mut counts, "embedded-file", 1) }
+            let _ = d.drop_key(root, "Collection")
+        }
     }
     for i in 0..d.objs.len() {
         if bad[d.nums[i].to_u64()] { d.objs[i] = Obj.Null; continue }
@@ -230,6 +304,12 @@ priv fn Doc.scrub(d: Doc, move o: Obj, bad: Vec<bool>, what: u32, mut counts: Ve
         .Dict(x) => .Dict(d.scrub_dict(move x, bad, what, mut counts))
         .Stream(s) => {
             let Stream { dict, data } = move s
+            if (what & CLEAN_ACTIONS) != 0 {
+                for e in d.outside(dict) {
+                    let _ = dict.remove(e.0)
+                    tally(mut counts, "external-stream", 1)
+                }
+            }
             .Stream(Stream { dict: d.scrub_dict(move dict, bad, what, mut counts), data: move data })
         }
         other => other
@@ -241,7 +321,8 @@ priv fn Doc.scrub_dict(d: Doc, move x: Dict, bad: Vec<bool>, what: u32, mut coun
     for e in move x.items {
         let Entry { key, val } = move e
         if key == "AA" && (what & (CLEAN_SCRIPTS | CLEAN_ACTIONS)) != 0 { tally(mut counts, "trigger", 1); continue }
-        if (what & CLEAN_METADATA) != 0 && (key == "Metadata" || key == "PieceInfo" || key == "LastModified") { tally(mut counts, "metadata", 1); continue }
+        if key == "OnInstantiate" && (what & CLEAN_SCRIPTS) != 0 { tally(mut counts, "javascript", 1); continue }
+        if (what & CLEAN_METADATA) != 0 && (key == "Metadata" || key == "SpiderInfo" || key == "PieceInfo" || key == "LastModified") { tally(mut counts, "metadata", 1); continue }
         if d.is_bad(val, bad, what, mut counts) { continue }
         out.items.push(Entry { key: move key, val: d.scrub(move val, bad, what, mut counts) })
     }

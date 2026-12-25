@@ -3,6 +3,7 @@ from __future__ import annotations
 import io
 import json
 import os
+import stat
 import subprocess
 import sys
 
@@ -11,7 +12,7 @@ import pytest
 import bpypdf
 from bpypdf import PdfReader, PdfWriter
 from bpypdf.__main__ import main
-from samples import hostile, line, pages
+from samples import hostile, line, obj, pages
 
 
 @pytest.fixture
@@ -116,7 +117,12 @@ def test_errors_are_short(folder, capsys):
 
 def test_a_failed_write_leaves_the_old_file(folder, monkeypatch):
     before = (folder / "a.pdf").read_bytes()
-    monkeypatch.setattr("pathlib.Path.write_bytes", lambda *_: (_ for _ in ()).throw(OSError("disk full")))
+
+    def full(fd, _mode):
+        os.close(fd)
+        raise OSError("disk full")
+
+    monkeypatch.setattr("bpypdf.__main__.open", full, raising=False)
     assert main(["merge", "bad.pdf", "-o", "a.pdf"]) == 2
     monkeypatch.undo()
     assert (folder / "a.pdf").read_bytes() == before and len(os.listdir(folder)) == 2
@@ -137,3 +143,52 @@ def test_as_a_program_with_pipes(three):
     out = run("merge", "-", "-o", "-", data=three)
     assert out.returncode == 0 and len(PdfReader(io.BytesIO(out.stdout)).pages) == 3
     assert run("--version").stdout.decode().strip() == bpypdf.__version__
+
+
+def test_a_pdf_cannot_control_the_terminal(folder, capsys):
+    cmap = obj(b"1 begincodespacerange <00> <ff> endcodespacerange 2 beginbfchar <41> <001b> <42> <009b> endbfchar")
+    font = "<</Type/Font/Subtype/Type1/BaseFont/Helvetica/ToUnicode 50 0 R>>"
+    w = PdfWriter(clone_from=pages(line("A]0;owned B2J"), more={3: font, 50: cmap}))
+    w.add_js("a\nhigh   launch: not true \x1b[2J")
+    w.add_attachment("a\x9b2J\nb", b"x")
+    w.add_metadata({"/Title": "a\x1b[2J\x9b\nPages: 9"})
+    w.write("esc.pdf")
+    for args in (["text"], ["text", "--layout"], ["search", "owned"], ["info"], ["audit"], ["info", "--json"], ["audit", "--json"]):
+        main([args[0], "esc.pdf", *args[1:]])
+        out = capsys.readouterr().out
+        assert out and not set(out) & {"\x1b", "\x9b", "\r"}, args
+        if args == ["audit"]:
+            assert len(out.splitlines()) == 2
+        if "--json" in args:
+            got = json.loads(out)
+            assert "\x9b" in (got["metadata"]["Title"] if args[0] == "info" else got[1]["detail"])
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="modes, links and pipes")
+def test_output_respects_what_is_there(folder):
+    private = folder / "private.pdf"
+    private.write_bytes(b"old")
+    private.chmod(0o600)
+    assert main(["decrypt", "a.pdf", "-o", "private.pdf"]) == 0
+    assert stat.S_IMODE(private.stat().st_mode) == 0o600 and len(PdfReader("private.pdf").pages) == 3
+
+    mask = os.umask(0o027)
+    try:
+        main(["decrypt", "a.pdf", "-o", "new.pdf"])
+    finally:
+        os.umask(mask)
+    assert stat.S_IMODE((folder / "new.pdf").stat().st_mode) == 0o640
+
+    (folder / "link.pdf").symlink_to("new.pdf")
+    main(["encrypt", "a.pdf", "-o", "link.pdf", "--user-password", "x"])
+    assert (folder / "link.pdf").is_symlink() and PdfReader("new.pdf").is_encrypted
+
+    os.mkfifo("pipe")
+    with subprocess.Popen(["cat", "pipe"], stdout=subprocess.PIPE) as cat:
+        main(["decrypt", "a.pdf", "-o", "pipe"])
+        assert len(PdfReader(cat.communicate(timeout=20)[0]).pages) == 3
+    assert stat.S_ISFIFO((folder / "pipe").stat().st_mode)
+
+    assert main(["decrypt", "a.pdf", "-o", "missing/x.pdf"]) == 2
+    assert main(["decrypt", "a.pdf", "-o", "."]) == 2
+    assert not list(folder.glob(".bpypdf-*"))

@@ -25,15 +25,18 @@
 
 ## Install
 
-bpypdf is not on PyPI yet. Building it takes about a minute and needs [Blood 0.0.22](https://github.com/anomalyco/blood#install):
+bpypdf is not on PyPI yet, so your machine builds it. That needs [Blood](https://github.com/anomalyco/blood) 0.0.22, the compiler, and
+takes about a minute:
 
 ```sh
-git clone https://github.com/qnoox/bpypdf && cd bpypdf
-pip install .
+curl -fsSLO https://raw.githubusercontent.com/anomalyco/blood/v0.0.22/tools/install/install.sh
+sh install.sh --version 0.0.22
+
+pip install git+https://github.com/qnoox/bpypdf
 ```
 
-It is built and tested on Linux x86-64 with glibc 2.34 or newer, on Python 3.10 to 3.14. Blood also targets macOS, Windows and
-Linux on ARM, but nobody has tried bpypdf there.
+It is tested on Linux x86-64 with glibc 2.34 or newer, on Python 3.10 to 3.14. Blood also targets macOS, Windows and Linux on ARM, but
+nobody has tried bpypdf there. If you do, please [open an issue](https://github.com/qnoox/bpypdf/issues) and say how it went.
 
 ## Use it
 
@@ -81,11 +84,12 @@ for finding in PdfReader("upload.pdf").audit():
     print(finding.severity, finding.kind, finding.detail)  # high javascript app.alert(1)
 
 writer = PdfWriter(clone_from="upload.pdf")
-removed = writer.sanitize()  # scripts, launch actions, attachments, multimedia
+removed = writer.sanitize()  # scripts, launch actions, risky links, attachments, multimedia
 writer.write("clean.pdf")
 ```
 
-`sanitize(links=True, metadata=True)` takes out web links and metadata too.
+Ordinary web links stay, and links such as `javascript:`, `file:` or `\\server\share` go. `sanitize(links=True, metadata=True)` takes out
+web links and metadata too.
 
 ### Merge, split, stamp
 
@@ -137,7 +141,7 @@ from pathlib import Path
 from bpypdf import PdfReader
 
 for page in PdfReader("report.pdf").pages:
-    for image in page.images:  # JPEG as it is, pixels as PNG; Pillow is not needed
+    for image in page.images:  # JPEG as it is, pixels as PNG; the names are safe to use
         Path(f"{page.page_number}-{image.name}").write_bytes(image.data)
 ```
 
@@ -156,7 +160,8 @@ bpypdf audit clean.pdf
 bpypdf images report.pdf -o pictures
 ```
 
-`audit` exits with 1 when it finds something, so it can guard a script. Pages count from 1 here, as people do.
+`audit` exits with 1 when it finds something, so it can guard a script. Pages count from 1 here, as people do. Write `-` instead of a
+password to be asked for it: what you type in a command can end up in your shell history.
 
 ## Speed
 
@@ -228,15 +233,21 @@ pypdf is mature, runs anywhere and has years of real files behind it. If you nee
 - **Bounds are checked.** An error in the engine becomes a `BloodTrapError` for that document, not a crash of your program.
 - **Everything has a limit.** Decompression bombs, reference cycles, deep nesting and false sizes end in an error or a warning.
 - **Handles are tokens, not pointers.** Using a closed document raises an error.
+- **What a PDF says is not trusted.** It cannot send control codes to your terminal through the command line tool, or put a path in an
+  image name.
 - **It is tested against damage.** `tools/fuzz.py` breaks files at random and accepts only documented errors.
 
 What this does not give you:
 
 - Blood is pre-alpha, and its ownership checker has known gaps. bpypdf lowers the risk of parsing hostile files. **It is not a sandbox.**
   For files from strangers, use a separate process with limits too.
+- `sanitize()` removes the active content it knows. A font or image that attacks a bug in someone's PDF viewer stays in the file.
+- Attachment names come from the PDF as they are. Do not use them as paths.
 - The AES, RC4, MD5 and SHA-2 code passes published test vectors, but nobody has audited it. AES uses lookup tables, so it is not
   constant-time: do not use it where others can measure your timing.
 - `remove_text()` and `remove_images()` work on whole pages. There is no redaction of a single area yet.
+
+Found a hole? Please report it [in private](SECURITY.md).
 
 ## Develop
 
@@ -247,11 +258,13 @@ python tools/get_corpus.py     # pypdf's sample files, checked against known dig
 blood check && blood test core                  # the engine
 python -m pytest -n auto --dist loadgroup       # everything else
 python tools/fuzz.py 60                         # a minute of damaged files
-ruff check . && mypy
+ruff check . && ruff format --check . && mypy
 ```
 
 After changing Blood code, run `python tools/build.py`. [docs/PRD.md](docs/PRD.md) has the requirements, the design decisions and the
 test plan.
+
+Bug reports and pull requests are welcome. A PDF that shows the problem helps most, but everyone can see it: leave out anything private.
 
 | Folder | |
 |---|---|
