@@ -1,0 +1,354 @@
+/// Images on a page, exported as files other programs can open.
+namespace bpypdf
+
+@derive(std.Json)
+pub struct Picture {
+    /// Resource name, joined with dots through nested forms. Inline images are `~0~`, `~1~`, ..
+    pub name: str
+    /// The image's object, or 0 for an inline image.
+    pub num: u32
+    pub width: i64
+    pub height: i64
+    pub filter: str
+}
+
+/// Lists the images a page uses, each object once.
+pub fn Doc.pictures(d: Doc, page: u32) -> Vec<Picture> fails { Error } {
+    let out: Vec<Picture> = []
+    let seen: Set<u32> = Set.new()
+    if d.get_dict(d.page_dict(page)?, "Resources") is .Some(res) { d.walk_pictures(res, "", 0, mut seen, mut out) }
+    let i: u64 = 0
+    for s in d.inline_images(d.content(page)?)? {
+        out.push(d.picture("~$i~", 0, s.dict))
+        i += 1
+    }
+    out
+}
+
+priv fn Doc.picture(d: Doc, name: str, num: u32, x: Dict) -> Picture {
+    let f = d.filters(x)
+    Picture {
+        name: name.clone(), num, width: d.get_int(x, "Width") ?? 0, height: d.get_int(x, "Height") ?? 0,
+        filter: if f.is_empty() { "" } else { f[f.len() - 1].clone() },
+    }
+}
+
+priv fn Doc.walk_pictures(d: Doc, res: Dict, above: str, depth: u64, mut seen: Set<u32>, mut out: Vec<Picture>) {
+    let .Some(all) = d.get_dict(res, "XObject") else { return }
+    for e in all.items {
+        let .Ref { num, .. } = e.val else { continue }
+        let .Stream(s) = d.at(num) else { continue }
+        if !seen.insert(num) { continue }
+        let name = if above == "" { e.key.clone() } else { "$above.${e.key}" }
+        if is_named(s.dict, "Subtype", "Image") { out.push(d.picture(name, num, s.dict)) }
+        else if depth < 16 && d.get_dict(s.dict, "Resources") is .Some(own) { d.walk_pictures(own, name, depth + 1, mut seen, mut out) }
+    }
+}
+
+priv const SHORT: [(str, str); 10] = [
+    ("W", "Width"), ("H", "Height"), ("BPC", "BitsPerComponent"), ("CS", "ColorSpace"), ("F", "Filter"),
+    ("DP", "DecodeParms"), ("D", "Decode"), ("IM", "ImageMask"), ("I", "Interpolate"), ("L", "Length"),
+]
+
+/// Inline images of a content stream, with their keys written out in full.
+priv fn Doc.inline_images(d: Doc, src: [u8]) -> Vec<Stream> fails { Error } {
+    let out: Vec<Stream> = []
+    let p: u64 = 0
+    while true {
+        match move next_token(src, mut p, 0, false)? {
+            .End => break
+            .Word { start, end } => {
+                if !std.bytes.eq(src[start..end], b"BI") { continue }
+                let from = p
+                let stop = skip_inline_image(src, p)
+                if out.len() < 10_000 { out.push(read_inline(src[from..stop])?) }
+                p = stop
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+priv fn read_inline(b: [u8]) -> Stream fails { Error } {
+    let x = Dict.new()
+    let p: u64 = 0
+    while true {
+        let key = match move next_token(b, mut p, 0, false)? { .Value(.Name(n)) => n, _ => break }
+        for s in SHORT { if s.0 == key { key = s.1.clone() } }
+        if move next_token(b, mut p, 0, false)? is .Value(v) { x.set(key, move v) } else { break }
+    }
+    if x.get("ColorSpace") is .Some(v) && v is .Name(n) {
+        let full = match n { "G" => "DeviceGray", "RGB" => "DeviceRGB", "CMYK" => "DeviceCMYK", "I" => "Indexed", _ => n.clone() }
+        x.set("ColorSpace", .Name(full))
+    }
+    // One white space byte after ID; `EI` and the white space before it at the end.
+    let from = std.num.min(p + 1, b.len())
+    let to = b.len()
+    if to >= from + 2 && b[to - 1] == 'I' && b[to - 2] == 'E' { to -= 2 }
+    if to > from && is_space(b[to - 1]) { to -= 1 }
+    Stream { dict: x, data: .Owned(b[from..to].to_vec()) }
+}
+
+/// An exported image: `ext` is `jpg`, `jp2`, `png`, `tif`, `jb2` or `bin`.
+pub struct File { pub ext: str, pub bytes: Vec<u8> }
+
+pub fn Doc.picture_file(d: Doc, num: u32) -> File fails { Error } {
+    let .Stream(s) = d.at(num) else { fail .Argument("object $num is not an image") }
+    d.export(s)?
+}
+
+pub fn Doc.inline_file(d: Doc, page: u32, index: u64) -> File fails { Error } {
+    let all = d.inline_images(d.content(page)?)?
+    if index >= all.len() { fail .Argument("no inline image $index") }
+    d.export(all[index])?
+}
+
+priv fn Doc.export(d: Doc, s: Stream) -> File fails { Error } {
+    let got = d.decode(s, MAX_STREAM)?
+    match got.codec {
+        "DCTDecode" => return File { ext: "jpg", bytes: got.bytes }
+        "JPXDecode" => return File { ext: "jp2", bytes: got.bytes }
+        "JBIG2Decode" => return File { ext: "jb2", bytes: got.bytes }
+        "CCITTFaxDecode" => return File { ext: "tif", bytes: d.fax_tiff(s.dict, got.bytes) }
+        _ => {}
+    }
+    match d.to_png(s.dict, got.bytes)? {
+        .Some(png) => File { ext: "png", bytes: png.clone() }
+        .None => File { ext: "bin", bytes: got.bytes }
+    }
+}
+
+// ---- Pixels to PNG ---------------------------------------------------------------------------
+
+/// How samples become colours.
+priv struct Space {
+    /// Samples per pixel.
+    n: u64
+    kind: Paint
+    /// RGB entries of an indexed space.
+    palette: Vec<u8>
+}
+
+@derive(Copy, Eq)
+priv enum Paint { Gray, Rgb, Cmyk, Indexed, Ink, Lab }
+
+priv fn Doc.color_space(d: Doc, o: Obj, depth: u64) -> Option<Space> fails { Error } {
+    let plain = fn_space(1, .Gray)
+    match d.resolve(o) {
+        .Name(n) => match n {
+            "DeviceGray" | "CalGray" | "G" => .Some(plain)
+            "DeviceRGB" | "CalRGB" | "RGB" => .Some(fn_space(3, .Rgb))
+            "DeviceCMYK" | "CMYK" => .Some(fn_space(4, .Cmyk))
+            _ => .None
+        }
+        .Array(xs) => {
+            if xs.is_empty() || depth > 4 { return .None }
+            let .Name(kind) = d.resolve(xs[0]) else { return .None }
+            match kind {
+                "ICCBased" => {
+                    if xs.len() < 2 { return .None }
+                    let x = as_dict(d.resolve(xs[1])) ?? return .None
+                    match d.get_int(x, "N") ?? 0 { 1 => .Some(plain), 3 => .Some(fn_space(3, .Rgb)), 4 => .Some(fn_space(4, .Cmyk)), _ => .None }
+                }
+                "Lab" => .Some(fn_space(3, .Lab))
+                "Separation" => .Some(fn_space(1, .Ink))
+                "Indexed" | "I" => {
+                    if xs.len() < 4 { return .None }
+                    let base = d.color_space(xs[1], depth + 1)? ?? return .None
+                    if base.kind == Paint.Indexed { return .None }
+                    let table: Vec<u8> = match d.resolve(xs[3]) {
+                        .Str(s) => s.clone()
+                        .Stream(s) => d.decode(s, 1_048_576)?.bytes
+                        _ => return .None
+                    }
+                    let pal: Vec<u8> = []
+                    let k: u64 = 0
+                    while k + base.n <= table.len() && pal.len() < 768 { push_rgb(mut pal, base.kind, table[k..(k + base.n)]); k += base.n }
+                    .Some(Space { n: 1, kind: .Indexed, palette: pal })
+                }
+                "DeviceGray" | "CalGray" | "DeviceRGB" | "CalRGB" | "DeviceCMYK" => d.color_space(.Name(kind.clone()), depth + 1)?
+                _ => .None
+            }
+        }
+        _ => .None
+    }
+}
+
+priv fn fn_space(n: u64, kind: Paint) -> Space { Space { n, kind, palette: [] } }
+
+/// Appends one pixel of 8-bit samples as RGB.
+priv fn push_rgb(mut out: Vec<u8>, kind: Paint, s: [u8]) {
+    match kind {
+        .Rgb => { out.push(s[0]); out.push(s[1]); out.push(s[2]) }
+        .Cmyk => {
+            let k = 255 - s[3].to_u32()
+            for i in 0..3u64 { out.push(((255 - s[i].to_u32()) * k / 255).to_u8()) }
+        }
+        .Lab => {
+            let l = (s[0].to_f64() / 255.0 * 100.0 + 16.0) / 116.0
+            let x = lab_part(l + (s[1].to_f64() - 128.0) / 500.0) * 0.9505
+            let y = lab_part(l)
+            let z = lab_part(l - (s[2].to_f64() - 128.0) / 200.0) * 1.089
+            out.push(srgb(3.2406 * x - 1.5372 * y - 0.4986 * z))
+            out.push(srgb(0.0 - 0.9689 * x + 1.8758 * y + 0.0415 * z))
+            out.push(srgb(0.0557 * x - 0.204 * y + 1.057 * z))
+        }
+        .Ink => for _ in 0..3u64 { out.push(255 - s[0]) }
+        _ => for _ in 0..3u64 { out.push(s[0]) }
+    }
+}
+
+priv fn lab_part(t: f64) -> f64 { if t > 6.0 / 29.0 { t * t * t } else { 3.0 * 36.0 / 841.0 * (t - 4.0 / 29.0) } }
+
+/// Linear light to an sRGB byte.
+priv fn srgb(v: f64) -> u8 {
+    let c = std.num.clamp(v, 0.0, 1.0)
+    let e = if c <= 0.0031308 { c * 12.92 } else { 1.055 * std.f64.pow(c, 1.0 / 2.4) - 0.055 }
+    (e * 255.0 + 0.5).to_u8()
+}
+
+/// Sample `i` of a row with `bits` per sample.
+@inline
+priv fn sample(row: [u8], i: u64, bits: u64) -> u32 {
+    if bits == 8 { return row[i].to_u32() }
+    if bits == 16 { return row[i * 2].to_u32() }
+    let at = i * bits
+    let shift = (8 - bits - at % 8).to_u32()
+    (row[at / 8].to_u32() >> shift) & ((1u32 << bits.to_u32()) - 1)
+}
+
+priv fn Doc.to_png(d: Doc, x: Dict, data: [u8]) -> Option<Vec<u8>> fails { Error } {
+    let w = std.num.max(d.get_int(x, "Width") ?? 0, 0).to_u64()
+    let h = std.num.max(d.get_int(x, "Height") ?? 0, 0).to_u64()
+    if w == 0 || h == 0 || w > 1_000_000 || h > 1_000_000 { return .None }
+    let mask = d.get(x, "ImageMask") is .Bool(true)
+    let bits = if mask { 1 } else { std.num.clamp(d.get_int(x, "BitsPerComponent") ?? 8, 0, 16).to_u64() }
+    if bits != 1 && bits != 2 && bits != 4 && bits != 8 && bits != 16 { return .None }
+    let space = if mask { fn_space(1, .Gray) } else if x.get("ColorSpace") is .Some(cs) { d.color_space(cs, 0)? ?? return .None } else { fn_space(1, .Gray) }
+    if space.kind == Paint.Indexed && space.palette.is_empty() { return .None }
+    let row = (w * space.n * bits + 7) / 8
+    // Never make more rows than the data holds, whatever the header claims.
+    let rows = std.num.min(h, (data.len() + row - 1) / row)
+    if rows == 0 { return .None }
+    let flip = false
+    if d.get(x, "Decode") is .Array(xs) && xs.len() >= 2 && space.kind != Paint.Indexed {
+        flip = (as_num(d.resolve(xs[0])) ?? 0.0) > (as_num(d.resolve(xs[1])) ?? 1.0)
+    }
+    // A stencil paints where samples are 0, so 0 is ink: black, as it is.
+    let top: u32 = (1u32 << (std.num.min(bits, 8)).to_u32()) - 1
+    let alpha = if d.get(x, "SMask") is .Stream(m) { d.soft_mask(m)? } else { Option<Alpha>.None }
+    let gray = space.kind is .Gray | .Ink
+    let out: Vec<u8> = Vec.with_capacity(rows * (w * 3 + 1))
+    let line: Vec<u8> = []
+    let pixel: [u8; 4] = [0; 4]
+    let short: Vec<u8> = []
+    for y in 0..rows {
+        let src = if (y + 1) * row <= data.len() { data[(y * row)..((y + 1) * row)] } else {
+            short = data[(y * row)..].to_vec()
+            short.resize_u8(row, 0)
+            short.view_of()
+        }
+        // Rows start with the PNG filter type, and `None` compresses well enough here.
+        out.push(0)
+        if alpha.is_none() && space.kind == Paint.Indexed && bits <= 8 { out.push_bytes(src); continue }
+        if alpha.is_none() && space.kind == Paint.Rgb && bits == 8 && !flip { out.push_bytes(src); continue }
+        if alpha.is_none() && gray && bits <= 8 && flip == (space.kind == Paint.Ink) { out.push_bytes(src); continue }
+        line.clear()
+        for i in 0..w {
+            for k in 0..space.n {
+                let v = sample(src, i * space.n + k, bits)
+                if flip { v = top - v }
+                pixel[k] = if space.kind == Paint.Indexed || bits >= 8 { v.to_u8() } else { (v * 255 / top).to_u8() }
+            }
+            if space.kind == Paint.Indexed {
+                let at = pixel[0].to_u64() * 3
+                if at + 3 <= space.palette.len() { line.push_bytes(space.palette.view_of()[at..(at + 3)]) } else { line.push_bytes([0, 0, 0]) }
+            } else if gray {
+                line.push(if space.kind == Paint.Ink { 255 - pixel[0] } else { pixel[0] })
+            } else {
+                push_rgb(mut line, space.kind, pixel[..space.n])
+            }
+            if alpha is .Some(a) { line.push(a.at(i, y, w, rows)) }
+        }
+        out.push_bytes(line)
+        if out.len() > MAX_STREAM * 2 { fail .Limit("the image is larger than the limit") }
+    }
+    let raw = alpha.is_none() && gray && bits <= 8 && flip == (space.kind == Paint.Ink)
+    let indexed = alpha.is_none() && space.kind == Paint.Indexed && bits <= 8
+    let color: u8 = if indexed { 3 } else if gray { if alpha.is_some() { 4 } else { 0 } } else { if alpha.is_some() { 6 } else { 2 } }
+    let depth: u8 = if raw || indexed { bits.to_u8() } else { 8 }
+    .Some(png(w, rows, depth, color, indexed, space.palette, out))
+}
+
+/// 8-bit opacity with its own size.
+priv struct Alpha { w: u64, h: u64, data: Vec<u8> }
+
+priv fn Alpha.at(a: Alpha, x: u64, y: u64, w: u64, h: u64) -> u8 {
+    let i = (y * a.h / h) * a.w + x * a.w / w
+    if i < a.data.len() { a.data[i] } else { 255 }
+}
+
+priv fn Doc.soft_mask(d: Doc, m: Stream) -> Option<Alpha> fails { Error } {
+    let w = std.num.max(d.get_int(m.dict, "Width") ?? 0, 0).to_u64()
+    let h = std.num.max(d.get_int(m.dict, "Height") ?? 0, 0).to_u64()
+    if w == 0 || h == 0 || w > 1_000_000 || h > 1_000_000 { return .None }
+    let bits = std.num.clamp(d.get_int(m.dict, "BitsPerComponent") ?? 8, 0, 16).to_u64()
+    if bits != 1 && bits != 2 && bits != 4 && bits != 8 && bits != 16 { return .None }
+    let got = d.decode(m, MAX_STREAM)?
+    if got.codec != "" { return .None }
+    let row = (w * bits + 7) / 8
+    let rows = std.num.min(h, got.bytes.len() / row)
+    if rows * w > MAX_STREAM { fail .Limit("the image mask is larger than the limit") }
+    let top: u32 = (1u32 << (std.num.min(bits, 8)).to_u32()) - 1
+    let data: Vec<u8> = Vec.with_capacity(rows * w)
+    for y in 0..rows {
+        let src = got.bytes.view_of()[(y * row)..((y + 1) * row)]
+        for i in 0..w { data.push((sample(src, i, bits) * 255 / top).to_u8()) }
+    }
+    .Some(Alpha { w, h, data })
+}
+
+priv fn push_chunk(mut out: Vec<u8>, kind: [u8], data: [u8]) {
+    out.push_u32_be(data.len().to_u32())
+    let from = out.len()
+    out.push_bytes(kind)
+    out.push_bytes(data)
+    out.push_u32_be(std.hash.crc32(out.view_of()[from..]))
+}
+
+/// A PNG file from filtered rows.
+priv fn png(w: u64, h: u64, bits: u8, color: u8, indexed: bool, palette: [u8], rows: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = [0x89, 'P', 'N', 'G', 13, 10, 26, 10]
+    let head: Vec<u8> = []
+    head.push_u32_be(w.to_u32())
+    head.push_u32_be(h.to_u32())
+    head.push_bytes([bits, color, 0, 0, 0])
+    push_chunk(mut out, b"IHDR", head)
+    if indexed { push_chunk(mut out, b"PLTE", palette) }
+    push_chunk(mut out, b"IDAT", deflate(rows, 6))
+    push_chunk(mut out, b"IEND", [])
+    out
+}
+
+/// Fax data in a TIFF file, which image programs can decode.
+priv fn Doc.fax_tiff(d: Doc, x: Dict, data: [u8]) -> Vec<u8> {
+    let all = d.get(x, "DecodeParms")
+    let parms = match all { .Array(xs) => if xs.is_empty() { Dict.new() } else if as_dict(d.resolve(xs[xs.len() - 1])) is .Some(p) { p.to_owned() } else { Dict.new() }, _ => if as_dict(all) is .Some(p) { p.to_owned() } else { Dict.new() } }
+    let k = d.get_int(parms, "K") ?? 0
+    let w = std.num.clamp(d.get_int(parms, "Columns") ?? 1728, 1, 1_000_000).to_u32()
+    let h = std.num.clamp(d.get_int(x, "Height") ?? 1, 1, 1_000_000).to_u32()
+    let black_is_1 = d.get(parms, "BlackIs1") is .Bool(true)
+    let out: Vec<u8> = ['I', 'I', 42, 0]
+    out.push_u32_le(8)
+    // (tag, type 3 short or 4 long, value)
+    let tags: [(u16, u16, u32); 9] = [
+        (256, 4, w), (257, 4, h), (258, 3, 1), (259, 3, if k < 0 { 4 } else { 3 }), (262, 3, if black_is_1 { 1 } else { 0 }),
+        (273, 4, 8 + 2 + 9 * 12 + 4), (278, 4, h), (279, 4, data.len().to_u32()), (292, 4, if k > 0 { 1 } else { 0 }),
+    ]
+    out.push_u16_le(9)
+    for t in tags { out.push_u16_le(t.0); out.push_u16_le(t.1); out.push_u32_le(1); out.push_u32_le(t.2) }
+    out.push_u32_le(0)
+    out.push_bytes(data)
+    out
+}

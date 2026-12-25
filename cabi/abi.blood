@@ -39,12 +39,18 @@ priv fn text(b: [u8]) -> str { std.text.from_utf8_lossy(b) }
 /// Runs one operation on a document and keeps its result, or its error, for `bpdf_take`.
 priv fn with(h: u64, f: |mut Session| -> Result<Vec<u8>, bpypdf.Error>) -> i64 {
     let .Some(s) = std.hot.try_box_take<Session>(h) else { return BAD_HANDLE }
-    s.out = []
-    let code = match move f(mut s) {
-        .Ok(v) => { s.out = move v; s.out.len().to_i64() + 1 }
-        .Err(e) => { s.out = bytes_of(e.message()); code_of(e) }
+    let r = f(mut s)
+    finish(h, move s, move r)
+}
+
+/// Stores the result for `bpdf_take`, puts the session back and gives the status.
+priv fn finish(h: u64, move s: Session, move r: Result<Vec<u8>, bpypdf.Error>) -> i64 {
+    let t = move s
+    let code = match move r {
+        .Ok(v) => { t.out = move v; t.out.len().to_i64() + 1 }
+        .Err(e) => { t.out = bytes_of(e.message()); code_of(e) }
     }
-    let _ = std.hot.try_box_put<Session>(h, move s)
+    let _ = std.hot.try_box_put<Session>(h, move t)
     code
 }
 
@@ -55,14 +61,9 @@ priv fn with_two(h: u64, other: u64, f: |mut Session, Session| -> Result<Vec<u8>
         let _ = std.hot.try_box_put<Session>(h, move s)
         return BAD_HANDLE
     }
-    s.out = []
-    let code = match move f(mut s, o) {
-        .Ok(v) => { s.out = move v; s.out.len().to_i64() + 1 }
-        .Err(e) => { s.out = bytes_of(e.message()); code_of(e) }
-    }
+    let r = f(mut s, o)
     let _ = std.hot.try_box_put<Session>(other, move o)
-    let _ = std.hot.try_box_put<Session>(h, move s)
-    code
+    finish(h, move s, move r)
 }
 
 priv fn store(move r: Result<bpypdf.Doc, bpypdf.Error>) -> u64 {
@@ -241,6 +242,15 @@ pub fn c_text(h: u64, num: u32, mode: u32) -> i64 {
     with(h) { mut s => try { s.doc.need_open()?; bytes_of(s.doc.text(num, mut s.fonts, mode == 1)?) } }
 }
 
+/// The text of many pages as a JSON list, extracted in parallel.
+@export("bpdf_texts")
+pub fn c_texts(h: u64, list: [u32], mode: u32) -> i64 {
+    // Not through `with`: a thread pool cannot be set up inside a closure.
+    let .Some(s) = std.hot.try_box_take<Session>(h) else { return BAD_HANDLE }
+    let r = provide { std.tasks.PoolTasks } { try { bytes_of(std.json.encode(s.doc.texts(list, mode == 1)?)) } }
+    finish(h, move s, move r)
+}
+
 @export("bpdf_words")
 pub fn c_words(h: u64, num: u32) -> i64 {
     with(h) { mut s => try { s.doc.need_open()?; bytes_of(std.json.encode(s.doc.page_words(num, mut s.fonts)?)) } }
@@ -288,3 +298,59 @@ pub fn c_attachments(h: u64) -> i64 { with(h) { mut s => try { s.doc.need_open()
 pub fn c_attach(h: u64, name: [u8], data: [u8], mime: [u8], description: [u8]) -> i64 {
     with(h) { mut s => try { s.doc.need_open()?; bytes_of("${s.doc.attach(text(name), data, text(mime), text(description))?}") } }
 }
+
+// ---- Forms -----------------------------------------------------------------------------------
+
+@export("bpdf_fields")
+pub fn c_fields(h: u64) -> i64 { with(h) { mut s => try { s.doc.need_open()?; bytes_of(std.json.encode(s.doc.fields())) } } }
+
+/// Sets a field. `values` is a JSON list of strings. Flag bit 0 draws the new value.
+@export("bpdf_fill")
+pub fn c_fill(h: u64, name: [u8], values: [u8], flags: u32) -> i64 {
+    with(h) { mut s => try {
+        s.doc.need_open()?
+        let list = std.json.decode<Vec<str>>(text(values)) ?? fail bpypdf.Error.Argument("values must be a JSON list of strings")
+        s.doc.fill(text(name), list, (flags & 1) != 0)?
+        []
+    } }
+}
+
+/// Draws annotations into the page. Page 0 means every page and drops the form. Flag bit 0 takes
+/// every annotation but links, instead of form fields only.
+@export("bpdf_flatten")
+pub fn c_flatten(h: u64, num: u32, flags: u32) -> i64 {
+    with(h) { mut s => try {
+        s.doc.need_open()?
+        let n = if num == 0 { s.doc.flatten_form()? } else { s.doc.flatten(num, (flags & 1) != 0)? }
+        bytes_of("$n")
+    } }
+}
+
+// ---- Images ----------------------------------------------------------------------------------
+
+@export("bpdf_images")
+pub fn c_images(h: u64, page: u32) -> i64 {
+    with(h) { mut s => try { s.doc.need_open()?; bytes_of(std.json.encode(s.doc.pictures(page)?)) } }
+}
+
+/// An image as a file: its extension, a line break, then the bytes. `num` is the image object, or
+/// zero for inline image `index` of `page`.
+@export("bpdf_image")
+pub fn c_image(h: u64, page: u32, num: u32, index: u64) -> i64 {
+    with(h) { mut s => try {
+        s.doc.need_open()?
+        let f = if num > 0 { s.doc.picture_file(num)? } else { s.doc.inline_file(page, index)? }
+        let out = bytes_of("${f.ext}\n")
+        out.push_bytes(f.bytes)
+        out
+    } }
+}
+
+// ---- Safety ----------------------------------------------------------------------------------
+
+@export("bpdf_audit")
+pub fn c_audit(h: u64) -> i64 { with(h) { mut s => try { bytes_of(std.json.encode(s.doc.audit()?)) } } }
+
+/// Removes active content; `what` holds the `CLEAN_*` bits.
+@export("bpdf_sanitize")
+pub fn c_sanitize(h: u64, what: u32) -> i64 { with(h) { mut s => try { bytes_of(std.json.encode(s.doc.sanitize(what)?)) } } }

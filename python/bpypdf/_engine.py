@@ -46,6 +46,7 @@ _CALLS: dict[str, tuple[Any, ...]] = {
     "content": (_n,),
     "set_content": (_n, *_BUF),
     "text": (_n, _n),
+    "texts": (*_U32, _n),
     "words": (_n,),
     "search": (*_BUF, _q, _q, _q, _n),
     "outline": (),
@@ -55,6 +56,13 @@ _CALLS: dict[str, tuple[Any, ...]] = {
     "labels": (),
     "attachments": (),
     "attach": (*_BUF, *_BUF, *_BUF, *_BUF),
+    "fields": (),
+    "fill": (*_BUF, *_BUF, _n),
+    "flatten": (_n, _n),
+    "images": (_n,),
+    "image": (_n, _n, _q),
+    "audit": (),
+    "sanitize": (_n,),
 }
 
 _ERRORS: dict[int, type[errors.PyPdfError]] = {

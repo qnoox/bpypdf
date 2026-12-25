@@ -361,3 +361,32 @@ pub fn Doc.search(d: Doc, query: str, from: u64, to: u64, limit: u64, exact: boo
     }
     out
 }
+
+/// The text of many pages, with the work spread over the available threads.
+pub fn Doc.texts(d: Doc, nums: [u32], layout: bool) -> Vec<str> needs { std.tasks.Tasks } fails { Error } {
+    d.need_open()?
+    let width = std.tasks.Tasks.width()
+    // Four parts per thread even out pages of different weight, while each part still shares its fonts.
+    let size = std.num.max((nums.len() + width * 4 - 1) / (width * 4), 1)
+    let starts: Vec<u64> = []
+    let at: u64 = 0
+    while at < nums.len() { starts.push(at); at += size }
+    let parts = std.tasks.par_map<u64, Result<Vec<str>, Error>>(starts, { from: u64 => d.texts_of(nums[from..std.num.min(from + size, nums.len())], layout) })
+    let out: Vec<str> = Vec.with_capacity(nums.len())
+    for p in move parts {
+        match move p {
+            .Ok(list) => for s in move list { out.push(move s) }
+            .Err(e) => fail e
+        }
+    }
+    out
+}
+
+priv fn Doc.texts_of(d: Doc, nums: [u32], layout: bool) -> Result<Vec<str>, Error> {
+    try {
+        let cache = FontCache.new()
+        let out: Vec<str> = []
+        for n in nums { out.push(d.text(n, mut cache, layout)?) }
+        out
+    }
+}

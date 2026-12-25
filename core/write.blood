@@ -107,7 +107,7 @@ priv fn Doc.write_trailer(d: Doc, mut e: Emit, t: Dict, count: u32, lock_num: u3
 }
 
 /// Positions in `objs` of everything the catalog and `/Info` lead to, in file order.
-priv fn Doc.reachable(d: Doc) -> Vec<u64> {
+pub fn Doc.reachable(d: Doc) -> Vec<u64> {
     let mark: Vec<bool> = Vec.filled(d.objs.len(), false)
     let in_doc: Set<u32> = Set.with_capacity(d.pages.len())
     for p in d.pages { let _ = in_doc.insert(p) }

@@ -1,0 +1,484 @@
+/// Interactive forms: reading fields, filling them in with visible appearances, and flattening.
+namespace bpypdf
+
+priv const MULTILINE: i64 = 0x1000
+priv const PASSWORD: i64 = 0x2000
+priv const RADIO: i64 = 0x8000
+priv const PUSH_BUTTON: i64 = 0x1_0000
+priv const COMB: i64 = 0x100_0000
+
+@derive(std.Json)
+pub struct Choice { pub value: str, pub label: str }
+
+@derive(std.Json)
+pub struct Field {
+    pub num: u32
+    /// The full name: every level joined with dots.
+    pub name: str
+    /// `Tx`, `Btn`, `Ch` or `Sig`.
+    pub kind: str
+    pub value: Option<str>
+    /// All selected values of a list that allows several.
+    pub values: Vec<str>
+    pub default: Option<str>
+    pub flags: i64
+    pub options: Vec<Choice>
+    /// What a check box or radio button can be set to, such as `Yes` and `Off`.
+    pub states: Vec<str>
+    pub widgets: Vec<u32>
+    /// Page number of each widget from zero, or -1.
+    pub pages: Vec<i64>
+    pub tooltip: str
+}
+
+priv fn Doc.value_text(d: Doc, o: Obj) -> Option<str> {
+    match d.resolve(o) {
+        .Str(s) => .Some(text_of(s))
+        .Name(n) => .Some(text_of(unescape_name(n)))
+        .Int(i) => .Some("$i")
+        .Real(r) => .Some("$r")
+        .Array(xs) => if xs.len() > 0 && d.resolve(xs[0]) is .Str(s) { .Some(text_of(s)) } else { .None }
+        .Stream(s) => {
+            let got = try { d.decode(s, 1_048_576)?.bytes } catch { _ => return .None }
+            .Some(text_of(got))
+        }
+        _ => .None
+    }
+}
+
+/// The value of `key` on a field or the nearest field above it.
+priv fn Doc.inherited(d: Doc, num: u32, key: str) -> Option<Obj> {
+    let at = num
+    for _ in 0..MAX_DEPTH {
+        let x = as_dict(d.at(at)) ?? return .None
+        if x.get(key) is .Some(v) { return .Some(d.resolve(v).to_owned()) }
+        at = ref_of(x, "Parent") ?? return .None
+    }
+    .None
+}
+
+priv fn Doc.form(d: Doc) -> Option<view Dict> from { d } {
+    if d.root() is .Some(root) { return d.get_dict(root, "AcroForm") }
+    .None
+}
+
+/// Every field that can hold a value, in form order.
+pub fn Doc.fields(d: Doc) -> Vec<Field> {
+    let out: Vec<Field> = []
+    let .Some(form) = d.form() else { return out }
+    let where_is: Map<u32, i64> = Map.new()
+    for i in 0..d.pages.len() {
+        if as_dict(d.at(d.pages[i])) is .Some(p) && d.get(p, "Annots") is .Array(xs) {
+            for a in xs { if a is .Ref { num, .. } { where_is.insert(num, i.to_i64()) } }
+        }
+    }
+    let seen: Set<u32> = Set.new()
+    if d.get(form, "Fields") is .Array(xs) {
+        for o in xs { if o is .Ref { num, .. } { d.walk_field(num, "", 0, where_is, mut seen, mut out) } }
+    }
+    out
+}
+
+priv fn Doc.walk_field(d: Doc, num: u32, above: str, depth: u64, where_is: Map<u32, i64>, mut seen: Set<u32>, mut out: Vec<Field>) {
+    if depth > MAX_DEPTH || !seen.insert(num) { return }
+    let .Some(x) = as_dict(d.at(num)) else { return }
+    let own = d.get_text(x, "T")
+    let name = if above == "" { own.clone() } else if own == "" { above.clone() } else { "$above.$own" }
+    let widgets: Vec<u32> = []
+    let parts: Vec<u32> = []
+    if d.get(x, "Kids") is .Array(ks) {
+        for k in ks {
+            let .Ref { num, .. } = k else { continue }
+            let .Some(y) = as_dict(d.at(num)) else { continue }
+            if y.has("T") || y.has("Kids") { parts.push(num) } else { widgets.push(num) }
+        }
+    }
+    let kind = if d.inherited(num, "FT") is .Some(v) && v is .Name(n) { n.clone() } else { "" }
+    if parts.is_empty() || !widgets.is_empty() {
+        if widgets.is_empty() && x.has("Rect") { widgets.push(num) }
+        if kind != "" { out.push(d.read_field(num, name, kind, widgets, where_is)) }
+    }
+    for p in parts { d.walk_field(p, name, depth + 1, where_is, mut seen, mut out) }
+}
+
+priv fn Doc.read_field(d: Doc, num: u32, name: str, kind: str, widgets: Vec<u32>, where_is: Map<u32, i64>) -> Field {
+    let value = Option<str>.None
+    let values: Vec<str> = []
+    if d.inherited(num, "V") is .Some(v) {
+        value = d.value_text(v)
+        if v is .Array(xs) { for x in xs { if d.value_text(x) is .Some(s) { values.push(s.clone()) } } }
+    }
+    let default = Option<str>.None
+    if d.inherited(num, "DV") is .Some(v) { default = d.value_text(v) }
+    let options: Vec<Choice> = []
+    if d.inherited(num, "Opt") is .Some(v) && v is .Array(xs) {
+        for x in xs {
+            let text = d.value_text(x) ?? ""
+            let label = text.clone()
+            if d.resolve(x) is .Array(pair) && pair.len() > 1 { label = d.value_text(pair[1]) ?? text.clone() }
+            options.push(Choice { value: text, label })
+        }
+    }
+    let states: Vec<str> = []
+    if kind == "Btn" {
+        for w in widgets { for s in d.widget_states(w) { if !states.contains(s) { states.push(s.clone()) } } }
+        if !states.is_empty() && !states.contains("Off") { states.push("Off") }
+    }
+    Field {
+        num, name: name.clone(), kind: kind.clone(), value, values, default,
+        flags: if d.inherited(num, "Ff") is .Some(v) { as_int(v) ?? 0 } else { 0 },
+        options, states, widgets: widgets.clone(), pages: [where_is.lookup(w) ?? -1 for w in widgets],
+        tooltip: if as_dict(d.at(num)) is .Some(x) { d.get_text(x, "TU") } else { "" },
+    }
+}
+
+priv fn Doc.widget_states(d: Doc, num: u32) -> Vec<str> {
+    let out: Vec<str> = []
+    if as_dict(d.at(num)) is .Some(x) && d.get_dict(x, "AP") is .Some(ap) && d.get(ap, "N") is .Dict(n) {
+        for e in n.items { out.push(text_of(unescape_name(e.key))) }
+    }
+    out
+}
+
+/// Sets a field by its full name, or by its last part when that is unique.
+pub fn Doc.fill(mut d: Doc, name: str, values: Vec<str>, draw: bool) fails { Error } {
+    let all = d.fields()
+    let hits: Vec<u64> = []
+    for i in 0..all.len() { if all[i].name == name { hits.push(i) } }
+    if hits.is_empty() { for i in 0..all.len() { if all[i].name.ends_with(".$name") { hits.push(i) } } }
+    if hits.is_empty() { fail .Argument("no form field named '$name'") }
+    if hits.len() > 1 && all[hits[0]].name != name { fail .Argument("several form fields end in '$name'; use the full name") }
+    for i in hits { d.fill_field(all[i], values, draw)? }
+}
+
+priv fn Doc.fill_field(mut d: Doc, f: Field, values: Vec<str>, draw: bool) fails { Error } {
+    let first = if values.is_empty() { "" } else { values[0].clone() }
+    match f.kind {
+        "Btn" => {
+            if (f.flags & PUSH_BUTTON) != 0 { fail .Argument("'${f.name}' is a push button and has no value") }
+            let want = if first == "" { "Off" } else { first.clone() }
+            if want != "Off" && !f.states.contains(want) {
+                fail .Argument("'$want' is not a state of '${f.name}'; it has: ${f.states}")
+            }
+            let raw: [u8] = want
+            let _ = d.set_key(f.num, "V", .Name(escape_name(raw)))
+            for w in f.widgets {
+                let on = d.widget_states(w).contains(want)
+                let _ = d.set_key(w, "AS", .Name(if on { escape_name(raw) } else { "Off" }))
+            }
+        }
+        "Tx" => {
+            let _ = d.set_key(f.num, "V", text_obj(first))
+            let _ = d.drop_key(f.num, "RV")
+            if draw { for w in f.widgets { d.draw_value(f, w, first)? } } else { d.ask_for_appearances()? }
+        }
+        "Ch" => {
+            let stored: Vec<Obj> = []
+            let shown = ""
+            for v in values {
+                let value = v.clone()
+                let label = v.clone()
+                for o in f.options { if o.value == v || o.label == v { value = o.value.clone(); label = o.label.clone(); break } }
+                stored.push(text_obj(value))
+                if shown != "" { shown.push("\n") }
+                shown.push(label)
+            }
+            let v: Obj = if stored.len() == 1 { stored[0].clone() } else { .Array(move stored) }
+            let _ = d.set_key(f.num, "V", move v)
+            let _ = d.drop_key(f.num, "I")
+            if draw { for w in f.widgets { d.draw_value(f, w, shown)? } } else { d.ask_for_appearances()? }
+        }
+        _ => fail .Unsupported("filling '${f.kind}' fields")
+    }
+}
+
+priv fn Doc.ask_for_appearances(mut d: Doc) fails { Error } {
+    let form = d.child(d.root_num()?, "AcroForm", Dict.new())?
+    let _ = d.set_key(form, "NeedAppearances", .Bool(true))
+}
+
+// ---- Appearances -----------------------------------------------------------------------------
+
+/// A default appearance string taken apart: font, size and the colour operators around them.
+priv struct Look { font: str, size: f64, rest: str }
+
+priv fn read_look(da: [u8]) -> Look {
+    let look = Look { font: "Helv", size: 0.0, rest: "" }
+    let p: u64 = 0
+    let args: Vec<Obj> = []
+    while true {
+        let tok = try { next_token(da, mut p, 0, false)? } catch { _ => break }
+        match move tok {
+            .Value(v) => args.push(move v)
+            .Word { start, end } => {
+                if std.bytes.eq(da[start..end], b"Tf") {
+                    if args.len() >= 2 {
+                        if args[args.len() - 2] is .Name(n) { look.font = n.clone() }
+                        look.size = as_num(args[args.len() - 1]) ?? 0.0
+                    }
+                } else {
+                    for a in args { look.rest.push(std.text.from_utf8_lossy(syntax(a))); look.rest.push(" ") }
+                    look.rest.push(std.text.from_utf8_lossy(da[start..end]))
+                    look.rest.push(" ")
+                }
+                args.clear()
+            }
+            .End => break
+            _ => {}
+        }
+    }
+    look
+}
+
+/// A font to write a field value with, and how to encode text for it.
+priv struct Pen { name: str, num: u32, font: Font, codes: Map<u32, u8> }
+
+priv fn Doc.make_pen(d: Doc, name: str, num: u32) -> Option<Pen> fails { Error } {
+    let x = as_dict(d.at(num)) ?? return .None
+    let font = d.read_font(x)?
+    if font.wide { return .None }
+    let codes: Map<u32, u8> = Map.new()
+    for c in 0..256u32 {
+        let v = font.text.get(255 - c)
+        if v != 0 && v < POOL { codes.insert(v, (255 - c).to_u8()) }
+    }
+    .Some(Pen { name: name.clone(), num, font, codes })
+}
+
+priv fn Pen.can_write(p: Pen, s: str) -> bool {
+    for c in s.chars() { let v: u32 = c; if v != 10 && v != 13 && !p.codes.contains(v) { return false } }
+    true
+}
+
+priv fn Pen.encode(p: Pen, s: str) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for c in s.chars() { let v: u32 = c; out.push(p.codes.lookup(v) ?? '?') }
+    out
+}
+
+priv fn Pen.measure(p: Pen, b: [u8]) -> f64 {
+    let w = 0.0
+    for c in b { w += p.font.width(c.to_u32()) }
+    w
+}
+
+/// The font named in the form's resources, or Helvetica when that one cannot write the text.
+priv fn Doc.pick_pen(mut d: Doc, name: str, text: str) -> Pen fails { Error } {
+    let form = d.child(d.root_num()?, "AcroForm", Dict.new())?
+    let dr = d.child(form, "DR", Dict.new())?
+    let fonts = d.child(dr, "Font", Dict.new())?
+    let num = if as_dict(d.at(fonts)) is .Some(x) { ref_of(x, name) ?? 0 } else { 0 }
+    if num > 0 && move d.make_pen(name, num)? is .Some(pen) { if pen.can_write(text) { return pen } }
+    let made = if as_dict(d.at(fonts)) is .Some(x) { ref_of(x, "BpHelv") ?? 0 } else { 0 }
+    if made == 0 {
+        let x = Dict.new()
+        x.set("Type", .Name("Font"))
+        x.set("Subtype", .Name("Type1"))
+        x.set("BaseFont", .Name("Helvetica"))
+        x.set("Encoding", .Name("WinAnsiEncoding"))
+        made = d.add(.Dict(move x))?
+        let _ = d.set_key(fonts, "BpHelv", Obj.Ref { num: made, gen: 0 })
+    }
+    let pen = d.make_pen("BpHelv", made)?
+    if move pen is .Some(p) {
+        // Characters no simple font has: let the viewer draw the field itself.
+        if !p.can_write(text) { d.ask_for_appearances()? }
+        return p
+    }
+    fail .Malformed("cannot make a font")
+}
+
+/// Breaks text into lines that fit `width`, at spaces where possible.
+priv fn Pen.wrap(p: Pen, text: str, size: f64, width: f64) -> Vec<str> {
+    let out: Vec<str> = []
+    for para in text.replace("\r\n", "\n").replace("\r", "\n").split("\n") {
+        let line = ""
+        for word in para.split(" ") {
+            let longer = if line == "" { word.clone() } else { "$line $word" }
+            if line != "" && p.measure(p.encode(longer)) * size > width {
+                out.push(std.mem.replace(mut line, word.clone()))
+            } else {
+                line = longer
+            }
+        }
+        out.push(line)
+        if out.len() > 10_000 { break }
+    }
+    out
+}
+
+priv fn push_color(mut out: std.bytes.Bytes, d: Doc, mk: Dict, key: str, stroke: bool) -> bool {
+    let .Array(xs) = d.get(mk, key) else { return false }
+    if xs.len() != 1 && xs.len() != 3 && xs.len() != 4 { return false }
+    for x in xs { write_real(mut out, as_num(d.resolve(x)) ?? 0.0); out.push_byte(' ') }
+    out.push_str(match (xs.len(), stroke) { (1, false) => "g ", (1, true) => "G ", (3, false) => "rg ", (3, true) => "RG ", (4, false) => "k ", _ => "K " })
+    true
+}
+
+/// Draws a text or choice value into the widget's normal appearance.
+priv fn Doc.draw_value(mut d: Doc, f: Field, widget: u32, value: str) fails { Error } {
+    let x = if as_dict(d.at(widget)) is .Some(w) { w.to_owned() } else { return }
+    let area = if x.get("Rect") is .Some(r) { d.read_rect(r) ?? return } else { return }
+    let w = area.x1 - area.x0
+    let h = area.y1 - area.y0
+    if !(w > 0.5 && h > 0.5) { return }
+    let mk = if d.get_dict(x, "MK") is .Some(m) { m.to_owned() } else { Dict.new() }
+    let turn = ((d.get_int(mk, "R") ?? 0) % 360 + 360) % 360
+    if turn == 90 || turn == 270 { let t = w; w = h; h = t }
+
+    let da: Vec<u8> = []
+    if d.inherited(widget, "DA") is .Some(v) && v is .Str(s) { da = s.clone() }
+    else if d.form() is .Some(form) && d.get(form, "DA") is .Str(s) { da = s.clone() }
+    let look = read_look(da)
+    let multi = f.kind == "Tx" && (f.flags & MULTILINE) != 0 || f.kind == "Ch" && value.contains("\n")
+    let shown = if (f.flags & PASSWORD) != 0 && f.kind == "Tx" { "*".repeat(value.char_count()) } else { value.clone() }
+    if !multi { shown = shown.replace("\r", " ").replace("\n", " ") }
+    let pen = d.pick_pen(look.font, shown)?
+    let edge = if mk.has("BC") { 1.0 } else { 0.0 }
+    if d.get_dict(x, "BS") is .Some(bs) { edge = std.num.clamp(as_num(d.get(bs, "W")) ?? edge, 0.0, 20.0) }
+    let pad = std.num.max(edge * 2.0, 2.0)
+    let room = std.num.max(w - pad * 2.0, 1.0)
+
+    let size = look.size
+    if size <= 0.0 {
+        size = if multi { 10.0 } else { std.num.clamp((h - pad * 2.0) * 0.8, 4.0, 12.0) }
+        if !multi {
+            let need = pen.measure(pen.encode(shown)) * size
+            if need > room { size = std.num.max(size * room / need, 4.0) }
+        }
+    }
+
+    let out = std.bytes.Bytes.new()
+    if push_color(mut out, d, mk, "BG", false) { push_rect(mut out, 0.0, 0.0, w, h); out.push_str("f ") }
+    if edge > 0.0 && push_color(mut out, d, mk, "BC", true) {
+        write_real(mut out, edge)
+        out.push_str(" w ")
+        push_rect(mut out, edge / 2.0, edge / 2.0, w - edge, h - edge)
+        out.push_str("S ")
+    }
+    out.push_str("/Tx BMC q ")
+    push_rect(mut out, edge, edge, w - edge * 2.0, h - edge * 2.0)
+    out.push_str("W n BT ")
+    out.push_str(if look.rest == "" { "0 g " } else { look.rest })
+    out.push_str("/${pen.name} ")
+    write_real(mut out, size)
+    out.push_str(" Tf ")
+    let quad = if d.inherited(widget, "Q") is .Some(q) { as_int(q) ?? 0 } else { 0 }
+    let cells = if d.inherited(widget, "MaxLen") is .Some(m) { as_int(m) ?? 0 } else { 0 }
+    let lines: Vec<str> = if multi { pen.wrap(shown, size, room) } else { [] }
+    if !multi { lines.push(shown) }
+    // Centre a single line on the capitals; start several at the top.
+    let y = if multi { h - pad - size * 0.9 } else { (h - size * 0.7) / 2.0 }
+    let at_x = 0.0
+    let at_y = 0.0
+    for line in lines {
+        let b = pen.encode(line)
+        if (f.flags & COMB) != 0 && cells > 0 && cells <= 1000 && !multi {
+            let cell = w / cells.to_f64()
+            for i in 0..std.num.min(b.len(), cells.to_u64()) {
+                let c = b.view_of()[i..(i + 1)]
+                push_show(mut out, i.to_f64() * cell + (cell - pen.measure(c) * size) / 2.0, y, mut at_x, mut at_y, c)
+            }
+        } else {
+            let free = room - pen.measure(b) * size
+            let x0 = pad + (if quad == 1 { free / 2.0 } else if quad == 2 { free } else { 0.0 })
+            push_show(mut out, x0, y, mut at_x, mut at_y, b)
+        }
+        y -= size * 1.15
+    }
+    out.push_str("ET Q EMC")
+
+    let form = Dict.new()
+    form.set("Type", .Name("XObject"))
+    form.set("Subtype", .Name("Form"))
+    form.set("BBox", Rect.new(0.0, 0.0, w, h).obj())
+    if turn != 0 {
+        let m: [i64; 4] = match turn { 90 => [0, 1, -1, 0], 180 => [-1, 0, 0, -1], _ => [0, -1, 1, 0] }
+        let list: Vec<Obj> = []
+        for v in m { list.push(.Int(v)) }
+        list.push(.Int(0))
+        list.push(.Int(0))
+        form.set("Matrix", .Array(move list))
+    }
+    let font = Dict.new()
+    font.set(pen.name, Obj.Ref { num: pen.num, gen: 0 })
+    let res = Dict.new()
+    res.set("Font", .Dict(move font))
+    form.set("Resources", .Dict(move res))
+    let made = d.add_packed(move form, out.into_vec())?
+    let ap = Dict.new()
+    ap.set("N", Obj.Ref { num: made, gen: 0 })
+    let _ = d.set_key(widget, "AP", .Dict(move ap))
+}
+
+priv fn push_rect(mut out: std.bytes.Bytes, x: f64, y: f64, w: f64, h: f64) {
+    for v in [x, y, w, h] { write_real(mut out, v); out.push_byte(' ') }
+    out.push_str("re ")
+}
+
+priv fn push_show(mut out: std.bytes.Bytes, x: f64, y: f64, mut at_x: f64, mut at_y: f64, text: [u8]) {
+    write_real(mut out, x - at_x)
+    out.push_byte(' ')
+    write_real(mut out, y - at_y)
+    out.push_str(" Td ")
+    write_string(mut out, text)
+    out.push_str(" Tj ")
+    at_x = x
+    at_y = y
+}
+
+// ---- Flattening ------------------------------------------------------------------------------
+
+/// Draws annotations into the page and removes them: form fields only, or every kind but links.
+pub fn Doc.flatten(mut d: Doc, num: u32, all: bool) -> u64 fails { Error } {
+    let list = if d.get(d.page_dict(num)?, "Annots") is .Array(xs) { xs.clone() } else { return 0 }
+    let keep: Vec<Obj> = []
+    let draw = std.bytes.Bytes.new()
+    let gone: u64 = 0
+    for a in list {
+        let x = if as_dict(d.resolve(a)) is .Some(y) { y.to_owned() } else { continue }
+        let kind = d.get_name(x, "Subtype")
+        if kind != "Widget" && (!all || kind == "Link") { keep.push(a.clone()); continue }
+        gone += 1
+        // Hidden annotations disappear without being drawn.
+        if ((d.get_int(x, "F") ?? 0) & 2) != 0 { continue }
+        let form = d.appearance(x) ?? continue
+        let area = if x.get("Rect") is .Some(r) { d.read_rect(r) ?? continue } else { continue }
+        let s = if as_dict(d.at(form)) is .Some(y) { y.to_owned() } else { continue }
+        let bbox = if s.get("BBox") is .Some(b) { d.read_rect(b) ?? continue } else { continue }
+        let m = if s.get("Matrix") is .Some(v) { d.read_mat(v) } else { Mat.id() }
+        // PDF 32000, 12.5.5: fit the transformed box of the appearance into the rectangle.
+        let b = bbox.under(m)
+        if !(b.x1 - b.x0 > 0.0 && b.y1 - b.y0 > 0.0) { continue }
+        let sx = (area.x1 - area.x0) / (b.x1 - b.x0)
+        let sy = (area.y1 - area.y0) / (b.y1 - b.y0)
+        let _ = d.set_key(form, "Type", .Name("XObject"))
+        let _ = d.set_key(form, "Subtype", .Name("Form"))
+        let name = d.add_resource(num, "XObject", "Bf", form)?
+        draw.push_str("q ")
+        for v in [sx, 0.0, 0.0, sy, area.x0 - b.x0 * sx, area.y0 - b.y0 * sy] { write_real(mut draw, v); draw.push_byte(' ') }
+        draw.push_str("cm /$name Do Q\n")
+    }
+    if draw.len() > 0 { d.wrap_content(num, [], draw.view_of())? }
+    if gone > 0 { if keep.is_empty() { let _ = d.drop_key(num, "Annots") } else { let _ = d.set_key(num, "Annots", .Array(move keep)) } }
+    gone
+}
+
+/// The object number of the normal appearance stream, picked by `/AS` when there are several.
+priv fn Doc.appearance(d: Doc, x: Dict) -> Option<u32> {
+    let ap = d.get_dict(x, "AP") ?? return .None
+    match d.get(ap, "N") {
+        .Stream(_) => ref_of(ap, "N")
+        .Dict(states) => ref_of(states, d.get_name(x, "AS"))
+        _ => .None
+    }
+}
+
+/// Flattens the fields of every page and drops the form itself.
+pub fn Doc.flatten_form(mut d: Doc) -> u64 fails { Error } {
+    let n: u64 = 0
+    let list = d.pages.clone()
+    for p in list { n += d.flatten(p, false)? }
+    let _ = d.drop_key(d.root_num()?, "AcroForm")
+    n
+}

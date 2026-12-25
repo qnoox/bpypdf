@@ -1,0 +1,226 @@
+/// Finding and removing what a PDF can do besides showing pages.
+namespace bpypdf
+
+@derive(std.Json)
+pub struct Finding {
+    /// `high`, `medium` or `info`.
+    pub severity: str
+    /// A stable name, such as `javascript`.
+    pub kind: str
+    /// The object it is in, or 0 for the whole file.
+    pub num: u32
+    pub detail: str
+}
+
+/// Bits of the `what` argument of [`Doc.sanitize`].
+pub const CLEAN_SCRIPTS: u32 = 1
+pub const CLEAN_ACTIONS: u32 = 2
+pub const CLEAN_FILES: u32 = 4
+pub const CLEAN_MEDIA: u32 = 8
+pub const CLEAN_LINKS: u32 = 16
+pub const CLEAN_METADATA: u32 = 32
+
+/// What an action dictionary does: severity, kind, and the clean-up bit that removes it.
+priv fn action_kind(s: str) -> Option<(str, str, u32)> {
+    match s {
+        "JavaScript" => .Some(("high", "javascript", CLEAN_SCRIPTS))
+        "Launch" => .Some(("high", "launch", CLEAN_ACTIONS))
+        "SubmitForm" => .Some(("medium", "submit-form", CLEAN_ACTIONS))
+        "ImportData" => .Some(("medium", "import-data", CLEAN_ACTIONS))
+        "GoToR" => .Some(("medium", "remote-goto", CLEAN_ACTIONS))
+        "GoToE" => .Some(("medium", "embedded-goto", CLEAN_ACTIONS))
+        "Rendition" | "Movie" | "Sound" | "RichMediaExecute" | "GoTo3DView" => .Some(("medium", "multimedia", CLEAN_MEDIA))
+        "URI" => .Some(("info", "link", CLEAN_LINKS))
+        _ => .None
+    }
+}
+
+/// Annotation types that carry files or players.
+priv fn annot_kind(s: str) -> Option<(str, str, u32)> {
+    match s {
+        "RichMedia" | "Movie" | "Sound" | "Screen" | "3D" => .Some(("medium", "multimedia", CLEAN_MEDIA))
+        "FileAttachment" => .Some(("medium", "embedded-file", CLEAN_FILES))
+        _ => .None
+    }
+}
+
+/// What a dictionary is, when it is something that is reported or removed as a whole.
+priv fn Doc.risk(d: Doc, x: Dict) -> Option<(str, str, u32)> {
+    if x.get("S") is .Some(v) && d.resolve(v) is .Name(n) && (!x.has("Type") || is_named(x, "Type", "Action")) {
+        if action_kind(n) is .Some(k) { return .Some(k.clone()) }
+    }
+    if x.has("JS") { return .Some(("high", "javascript", CLEAN_SCRIPTS)) }
+    if x.get("Subtype") is .Some(v) && v is .Name(n) && (x.has("Rect") || is_named(x, "Type", "Annot")) { return annot_kind(n) }
+    if is_named(x, "Type", "EmbeddedFile") { return .Some(("medium", "embedded-file", CLEAN_FILES)) }
+    .None
+}
+
+/// Lists active and hidden content. Looks at every object that the document uses.
+pub fn Doc.audit(d: Doc) -> Vec<Finding> fails { Error } {
+    d.need_open()?
+    let out: Vec<Finding> = []
+    for i in d.reachable() { d.audit_value(d.objs[i], d.nums[i], mut out) }
+    if d.root() is .Some(root) {
+        let num = d.root_num()?
+        if root.has("OpenAction") && as_dict(d.get(root, "OpenAction")) is .Some(a) && !is_named(a, "S", "GoTo") {
+            out.push(Finding { severity: "high", kind: "open-action", num, detail: "runs when the file is opened" })
+        }
+        if d.get_dict(root, "AcroForm") is .Some(f) && f.has("XFA") {
+            out.push(Finding { severity: "medium", kind: "xfa", num, detail: "an XML form that can hold scripts" })
+        }
+    }
+    if d.encrypted { out.push(Finding { severity: "info", kind: "encrypted", num: 0, detail: d.info().method }) }
+    let ends: u64 = 0
+    let p: u64 = 0
+    while true {
+        let hit = std.bytes.find(d.data, p, d.data.len(), b"%%EOF")
+        if hit >= d.data.len() { break }
+        ends += 1
+        p = hit + 5
+    }
+    if ends > 1 {
+        out.push(Finding { severity: "info", kind: "revisions", num: 0, detail: "$ends end markers: earlier versions may still be in the file" })
+    }
+    if !d.warnings.is_empty() { out.push(Finding { severity: "info", kind: "repaired", num: 0, detail: d.warnings[0].clone() }) }
+    out
+}
+
+priv fn Doc.audit_value(d: Doc, o: Obj, num: u32, mut out: Vec<Finding>) {
+    if out.len() >= 10_000 { return }
+    match o {
+        .Array(xs) => for x in xs { d.audit_value(x, num, mut out) }
+        .Dict(x) => d.audit_dict(x, num, mut out)
+        .Stream(s) => {
+            if s.dict.has("F") && d.get_dict(s.dict, "F").is_some() {
+                out.push(Finding { severity: "medium", kind: "external-stream", num, detail: "data is read from another file" })
+            }
+            d.audit_dict(s.dict, num, mut out)
+        }
+        _ => {}
+    }
+}
+
+priv fn Doc.audit_dict(d: Doc, x: Dict, num: u32, mut out: Vec<Finding>) {
+    if d.risk(x) is .Some(r) {
+        let detail = match r.1 {
+            "javascript" => d.script_text(x)
+            "link" => d.get_text(x, "URI")
+            "launch" | "remote-goto" | "submit-form" => {
+                match d.get(x, "F") { .Str(s) => text_of(s), .Dict(f) => d.get_text(f, "F"), _ => "" }
+            }
+            _ => ""
+        }
+        out.push(Finding { severity: r.0.clone(), kind: r.1.clone(), num, detail })
+    }
+    if x.has("AA") { out.push(Finding { severity: "medium", kind: "trigger", num, detail: "actions that run on events" }) }
+    for e in x.items { d.audit_value(e.val, num, mut out) }
+}
+
+/// The beginning of a script.
+priv fn Doc.script_text(d: Doc, x: Dict) -> str {
+    let s = match d.get(x, "JS") {
+        .Str(s) => text_of(s)
+        .Stream(s) => { let got = try { d.decode(s, 1_048_576)?.bytes } catch { _ => return "" }; text_of(got) }
+        _ => ""
+    }
+    let out = ""
+    let n: u64 = 0
+    for c in s.chars() { if n >= 200 { break }; out.push_scalar(c); n += 1 }
+    out
+}
+
+@derive(std.Json)
+pub struct Removed { pub kind: str, pub count: u64 }
+
+/// Removes the kinds of content selected by `what` and reports how much was removed.
+pub fn Doc.sanitize(mut d: Doc, what: u32) -> Vec<Removed> fails { Error } {
+    d.need_open()?
+    let counts: Vec<Removed> = []
+    // Objects that go as a whole, so that references to them go too.
+    let bad: Vec<bool> = Vec.filled(d.index.len(), false)
+    for i in 0..d.objs.len() {
+        if as_dict(d.objs[i]) is .Some(x) && d.risk(x) is .Some(r) && (r.2 & what) != 0 {
+            bad[d.nums[i].to_u64()] = true
+            tally(mut counts, r.1, 1)
+        }
+    }
+    let root = d.root_num()?
+    if d.root() is .Some(r) {
+        let x = r.to_owned()
+        if (what & (CLEAN_SCRIPTS | CLEAN_ACTIONS)) != 0 && as_dict(d.get(x, "OpenAction")) is .Some(a) && !is_named(a, "S", "GoTo") {
+            let _ = d.drop_key(root, "OpenAction")
+            tally(mut counts, "open-action", 1)
+        }
+        if d.get_dict(x, "Names") is .Some(names) {
+            let y = names.to_owned()
+            for pair in [("JavaScript", "javascript", CLEAN_SCRIPTS), ("EmbeddedFiles", "embedded-file", CLEAN_FILES), ("Renditions", "multimedia", CLEAN_MEDIA)] {
+                if (what & pair.2) != 0 && y.remove(pair.0) { tally(mut counts, pair.1, 1) }
+            }
+            let _ = d.set_key(root, "Names", .Dict(move y))
+        }
+        if (what & CLEAN_SCRIPTS) != 0 && d.get_dict(x, "AcroForm") is .Some(f) && f.has("XFA") {
+            let y = f.to_owned()
+            let _ = y.remove("XFA")
+            let _ = d.set_key(root, "AcroForm", .Dict(move y))
+            tally(mut counts, "xfa", 1)
+        }
+        if (what & CLEAN_FILES) != 0 { for key in ["AF", "Collection"] { let _ = d.drop_key(root, key) } }
+    }
+    for i in 0..d.objs.len() {
+        if bad[d.nums[i].to_u64()] { d.objs[i] = Obj.Null; continue }
+        let o = std.mem.replace(mut d.objs[i], .Null)
+        let next = d.scrub(move o, bad, what, mut counts)
+        d.objs[i] = move next
+    }
+    if (what & CLEAN_METADATA) != 0 {
+        if d.trailer.remove("Info") { tally(mut counts, "metadata", 1) }
+    }
+    d.edits += 1
+    d.imports.clear()
+    counts
+}
+
+priv fn tally(mut counts: Vec<Removed>, kind: str, n: u64) {
+    for i in 0..counts.len() { if counts[i].kind == kind { counts[i].count += n; return } }
+    counts.push(Removed { kind: kind.clone(), count: n })
+}
+
+priv fn Doc.is_bad(d: Doc, o: Obj, bad: Vec<bool>, what: u32, mut counts: Vec<Removed>) -> bool {
+    match o {
+        .Ref { num, .. } => num.to_u64() < bad.len() && bad[num.to_u64()]
+        .Dict(x) => {
+            if d.risk(x) is .Some(r) && (r.2 & what) != 0 { tally(mut counts, r.1, 1); return true }
+            false
+        }
+        _ => false
+    }
+}
+
+/// A value without the unwanted parts inside it.
+priv fn Doc.scrub(d: Doc, move o: Obj, bad: Vec<bool>, what: u32, mut counts: Vec<Removed>) -> Obj {
+    match move o {
+        .Array(xs) => {
+            let out: Vec<Obj> = Vec.with_capacity(xs.len())
+            for x in move xs { if !d.is_bad(x, bad, what, mut counts) { out.push(d.scrub(move x, bad, what, mut counts)) } }
+            .Array(move out)
+        }
+        .Dict(x) => .Dict(d.scrub_dict(move x, bad, what, mut counts))
+        .Stream(s) => {
+            let Stream { dict, data } = move s
+            .Stream(Stream { dict: d.scrub_dict(move dict, bad, what, mut counts), data: move data })
+        }
+        other => other
+    }
+}
+
+priv fn Doc.scrub_dict(d: Doc, move x: Dict, bad: Vec<bool>, what: u32, mut counts: Vec<Removed>) -> Dict {
+    let out = Dict { items: Vec.with_capacity(x.items.len()) }
+    for e in move x.items {
+        let Entry { key, val } = move e
+        if key == "AA" && (what & (CLEAN_SCRIPTS | CLEAN_ACTIONS)) != 0 { tally(mut counts, "trigger", 1); continue }
+        if (what & CLEAN_METADATA) != 0 && (key == "Metadata" || key == "PieceInfo" || key == "LastModified") { tally(mut counts, "metadata", 1); continue }
+        if d.is_bad(val, bad, what, mut counts) { continue }
+        out.items.push(Entry { key: move key, val: d.scrub(move val, bad, what, mut counts) })
+    }
+    out
+}
