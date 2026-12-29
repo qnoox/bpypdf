@@ -1,3 +1,5 @@
+[![BloodPkg](https://bloodpkg.org/badge/qnoox/bpypdf.svg)](https://bloodpkg.org/pkg/qnoox/bpypdf/)
+
 <h1><img alt="bpypdf" src="docs/banner.png"></h1>
 
 **Read, change, search and clean PDF files from Python.** The API you know from
