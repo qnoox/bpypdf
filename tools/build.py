@@ -1,4 +1,4 @@
-"""Builds the native library into python/bpypdf. Needs Blood 0.0.22 on the path or in ~/.blood/bin.
+"""Builds the native library into python/bpypdf. Needs Blood 0.0.30 on the path or in ~/.blood/bin.
 
     python tools/build.py [--portable]
 
@@ -22,7 +22,7 @@ def build(portable: bool = False) -> Path:
     home = Path.home() / ".blood" / "bin" / "blood"
     blood = shutil.which("blood") or (str(home) if home.exists() else None)
     if not blood:
-        raise SystemExit("Blood 0.0.22 is needed to build bpypdf: https://github.com/anomalyco/blood")
+        raise SystemExit("Blood 0.0.30 is needed to build bpypdf: https://github.com/anomalyco/blood")
     out = ROOT / "python" / "bpypdf" / f"libbpypdf.{SUFFIX}"
     # Built next to the target and moved over it, so a running process keeps its open library.
     temporary = out.with_name(f"new-{os.getpid()}.{SUFFIX}")

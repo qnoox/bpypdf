@@ -37,11 +37,11 @@ Python 3.10 or newer. It needs nothing else.
 
 <br>
 
-This needs [Blood](https://github.com/anomalyco/blood) 0.0.22, the compiler, and takes about a minute:
+This needs [Blood](https://github.com/anomalyco/blood) 0.0.30, the compiler, and takes about a minute:
 
 ```sh
-curl -fsSLO https://raw.githubusercontent.com/anomalyco/blood/v0.0.22/tools/install/install.sh
-sh install.sh --version 0.0.22
+curl -fsSLO https://raw.githubusercontent.com/anomalyco/blood/v0.0.30/tools/install/install.sh
+sh install.sh --version 0.0.30
 
 pip install git+https://github.com/qnoox/bpypdf
 ```

@@ -1,6 +1,6 @@
 # bpypdf: product requirements
 
-**Status:** v0.1 · **Reference:** [pypdf](https://github.com/py-pdf/pypdf) 7.4 · **Engine:** [Blood](https://github.com/anomalyco/blood) 0.0.22
+**Status:** v0.1 · **Reference:** [pypdf](https://github.com/py-pdf/pypdf) 7.4 · **Engine:** [Blood](https://github.com/anomalyco/blood) 0.0.30
 
 ## 1. Problem
 
@@ -135,7 +135,7 @@ numbers in the README come from the committed script.
 
 | Risk | Mitigation |
 |---|---|
-| Blood changes without backward compatibility before 1.0 | Pin `toolchain: "0.0.22"`; users get a prebuilt wheel |
+| Blood changes without backward compatibility before 1.0 | Pin `toolchain: "0.0.30"`; users get a prebuilt wheel |
 | Blood bugs | Differential and fuzz tests; traps are contained |
 | Text differs from pypdf | Compare words, not whitespace; document it |
 | Prebuilt wheels cover few platforms at first | Linux x86-64 first. macOS arm64 and Linux arm64 are supported by Blood but untested here |
