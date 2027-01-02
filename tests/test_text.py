@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import struct
+
 import pytest
 
 from bpypdf import PdfReader
@@ -119,3 +121,78 @@ def test_odd_content_never_raises(content):
     p.extract_text(extraction_mode="layout")
     p.extract_words()
     p.search("x")
+
+
+def truetype(cmaps: dict[tuple[int, int], bytes], glyphs: list[int | str], version: int = 0x20000) -> bytes:
+    """A font with only the tables that lead from codes to names. A glyph is a number of the standard names, or a name."""
+    own = [g for g in glyphs if isinstance(g, str)]
+    indexes = [258 + own.index(g) if isinstance(g, str) else g for g in glyphs]
+    post = struct.pack(">I28xH", version, len(glyphs)) + struct.pack(f">{len(glyphs)}H", *indexes)
+    post += b"".join(bytes([len(g)]) + g.encode() for g in own)
+    heads, body = b"", b""
+    for (platform, encoding), table in cmaps.items():
+        heads += struct.pack(">HHI", platform, encoding, 4 + 8 * len(cmaps) + len(body))
+        body += table
+    cmap = struct.pack(">HH", 0, len(cmaps)) + heads + body
+    start = 12 + 32
+    return (
+        struct.pack(">IHHHH", 0x10000, 2, 0, 0, 0)
+        + struct.pack(">4sIII", b"cmap", 0, start, len(cmap))
+        + struct.pack(">4sIII", b"post", 0, start + len(cmap), len(post))
+        + cmap
+        + post
+    )
+
+
+def format_4(codes: dict[int, int], array: bool = False) -> bytes:
+    """Every code is a segment of its own, by a distance or through the array of glyphs."""
+    segments = [*sorted(codes.items()), (0xFFFF, 0)]
+    n = len(segments)
+    column = lambda values: struct.pack(f">{n}H", *values)  # noqa: E731
+    deltas = [0 if array and c != 0xFFFF else (g - c) & 0xFFFF for c, g in segments]
+    offsets = [2 * n if array and c != 0xFFFF else 0 for c, _ in segments]
+    data = column(c for c, _ in segments) + b"\0\0" + column(c for c, _ in segments) + column(deltas) + column(offsets)
+    data += column(g for _, g in segments) if array else b""
+    return struct.pack(">HHHHHHH", 4, 14 + len(data), 0, 2 * n, 0, 0, 0) + data
+
+
+def with_font(file: bytes, text: bytes, extra: str = "") -> str:
+    more = font(
+        f"/Subtype/TrueType/BaseFont/ABCDEF+Some/FirstChar 0/Widths[{'500 ' * 256}]/FontDescriptor 50 0 R{extra}",
+        _50="<</Type/FontDescriptor/FontName/ABCDEF+Some/Flags 4/FontFile2 51 0 R>>",
+        _51=obj(file),
+    )
+    return read(f"BT /F1 12 Tf 72 700 Td <{text.hex()}> Tj ET", **more)
+
+
+NAMES = [0, 36, "eacute", "uni20AC", "f_i", "g17", 3]  # .notdef, A, é, €, fi, a name that says nothing, a space
+TABLE_0 = struct.pack(">HHH", 0, 262, 0) + bytes([0, 1, 2, 3, 4, 5, 6]).ljust(256, b"\0")
+TABLE_6 = struct.pack(">HHHHH5H", 6, 20, 0, 1, 5, 1, 2, 3, 4, 5)
+CODES = {1: 1, 2: 2, 3: 3, 4: 4, 5: 5}
+
+
+@pytest.mark.parametrize("cmaps", [
+    {(1, 0): TABLE_0},
+    {(1, 0): TABLE_6},
+    {(3, 0): format_4(CODES)},
+    {(3, 0): format_4({0xF000 + c: g for c, g in CODES.items()})},
+    {(1, 0): TABLE_0[:6] + bytes(256), (3, 0): format_4({0xF000 + c: g for c, g in CODES.items()}, array=True)},
+])  # fmt: skip
+def test_letters_from_the_names_in_a_font(cmaps):
+    """The PDF does not say what its codes mean, so the names of the glyphs do."""
+    assert with_font(truetype(cmaps, NAMES), b"\x01\x02\x03\x04") == "Aé€fi"
+
+
+def test_names_in_a_font_are_the_last_resort():
+    some = truetype({(1, 0): struct.pack(">HHHHH3H", 6, 16, 0, 65, 3, 2, 5, 9)}, NAMES)
+    # Code 65 is an é. The glyph of 66 has a name that says nothing, and 67 has no glyph: both stay as they were.
+    assert with_font(some, b"ABC") == "éBC"
+    assert with_font(some, b"ABC", "/Encoding/WinAnsiEncoding") == "ABC"
+    assert with_font(truetype({(1, 0): TABLE_0}, NAMES, 0x30000), b"ABC") == "ABC"
+
+
+def test_broken_tables_in_a_font():
+    some = truetype({(3, 0): format_4(CODES, array=True), (1, 0): TABLE_6}, NAMES)
+    for end in range(0, len(some), 3):
+        with_font(some[:end], b"\x01\x02ABC")
+        with_font(some[:end] + b"\xff" * (len(some) - end), b"\x01\x02ABC")

@@ -199,7 +199,7 @@ priv fn hex_scalar(b: [u8]) -> u32 {
 }
 
 /// Puts the text for a glyph name, taking `f_i` apart.
-priv fn put_glyph(mut m: CodeMap, code: u32, name: str) {
+pub fn put_glyph(mut m: CodeMap, code: u32, name: str) {
     let c = glyph_char(name)
     if c != 0 { m.put(code, c); return }
     let b: [u8] = name
@@ -308,16 +308,20 @@ priv fn Doc.read_metrics(d: Doc, desc: Dict, mut f: Font) {
 
 priv fn Doc.read_simple_font(d: Doc, x: Dict, kind: str, mut f: Font) fails { Error } {
     let symbolic = false
+    let truetype = false
     let file: Vec<u8> = []
     if d.get_dict(x, "FontDescriptor") is .Some(desc) {
         d.read_metrics(desc, mut f)
         symbolic = ((d.get_int(desc, "Flags") ?? 0) & 4) != 0
-        if f.text.table.is_empty() && !x.has("Encoding") && d.get(desc, "FontFile") is .Stream(s) { file = d.soft_decode(s)? }
+        if f.text.table.is_empty() && !x.has("Encoding") {
+            if d.get(desc, "FontFile") is .Stream(s) { file = d.soft_decode(s)? }
+            else if d.get(desc, "FontFile2") is .Stream(s) { file = d.soft_decode(s)?; truetype = true }
+        }
         // The codes follow the font file, in a format that is not read here.
         f.guess = f.text.table.is_empty() && !x.has("Encoding") && (desc.has("FontFile2") || desc.has("FontFile3"))
     }
     let core = core_font(f.name)
-    d.simple_encoding(x, core, file, mut f)
+    d.simple_encoding(x, core, file, truetype, mut f)
 
     let scale = 0.001
     if kind == "Type3" {
@@ -339,7 +343,7 @@ priv fn Doc.read_simple_font(d: Doc, x: Dict, kind: str, mut f: Font) fails { Er
 }
 
 /// Fills in the characters that `/ToUnicode` did not cover.
-priv fn Doc.simple_encoding(d: Doc, x: Dict, core: Option<u64>, file: [u8], mut f: Font) {
+priv fn Doc.simple_encoding(d: Doc, x: Dict, core: Option<u64>, file: [u8], truetype: bool, mut f: Font) {
     let m = CodeMap.new()
     let base = d.get_name(x, "Encoding")
     let enc = d.get_dict(x, "Encoding")
@@ -352,7 +356,7 @@ priv fn Doc.simple_encoding(d: Doc, x: Dict, core: Option<u64>, file: [u8], mut 
         }
         m.put(c.to_u32(), v.to_u32())
     }
-    if !file.is_empty() { type1_encoding(file, mut m) }
+    if truetype { truetype_encoding(file, mut m) } else if !file.is_empty() { type1_encoding(file, mut m) }
     if enc is .Some(e) && d.get(e, "Differences") is .Array(xs) {
         let code: i64 = 0
         for v in xs {

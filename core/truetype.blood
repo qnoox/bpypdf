@@ -1,0 +1,114 @@
+/// Characters from the tables of a TrueType font, for PDF files that do not say what their codes mean.
+namespace bpypdf
+
+/// The characters of the 258 glyph names that every `post` table can refer to by number.
+priv const MAC_GLYPHS: [u16; 258] = [
+    0x0000, 0x0000, 0x0000, 0x0020, 0x0021, 0x0022, 0x0023, 0x0024, 0x0025, 0x0026, 0x0027, 0x0028, 0x0029, 0x002a, 0x002b, 0x002c,
+    0x002d, 0x002e, 0x002f, 0x0030, 0x0031, 0x0032, 0x0033, 0x0034, 0x0035, 0x0036, 0x0037, 0x0038, 0x0039, 0x003a, 0x003b, 0x003c,
+    0x003d, 0x003e, 0x003f, 0x0040, 0x0041, 0x0042, 0x0043, 0x0044, 0x0045, 0x0046, 0x0047, 0x0048, 0x0049, 0x004a, 0x004b, 0x004c,
+    0x004d, 0x004e, 0x004f, 0x0050, 0x0051, 0x0052, 0x0053, 0x0054, 0x0055, 0x0056, 0x0057, 0x0058, 0x0059, 0x005a, 0x005b, 0x005c,
+    0x005d, 0x005e, 0x005f, 0x0060, 0x0061, 0x0062, 0x0063, 0x0064, 0x0065, 0x0066, 0x0067, 0x0068, 0x0069, 0x006a, 0x006b, 0x006c,
+    0x006d, 0x006e, 0x006f, 0x0070, 0x0071, 0x0072, 0x0073, 0x0074, 0x0075, 0x0076, 0x0077, 0x0078, 0x0079, 0x007a, 0x007b, 0x007c,
+    0x007d, 0x007e, 0x00c4, 0x00c5, 0x00c7, 0x00c9, 0x00d1, 0x00d6, 0x00dc, 0x00e1, 0x00e0, 0x00e2, 0x00e4, 0x00e3, 0x00e5, 0x00e7,
+    0x00e9, 0x00e8, 0x00ea, 0x00eb, 0x00ed, 0x00ec, 0x00ee, 0x00ef, 0x00f1, 0x00f3, 0x00f2, 0x00f4, 0x00f6, 0x00f5, 0x00fa, 0x00f9,
+    0x00fb, 0x00fc, 0x2020, 0x00b0, 0x00a2, 0x00a3, 0x00a7, 0x2022, 0x00b6, 0x00df, 0x00ae, 0x00a9, 0x2122, 0x00b4, 0x00a8, 0x2260,
+    0x00c6, 0x00d8, 0x221e, 0x00b1, 0x2264, 0x2265, 0x00a5, 0x00b5, 0x2202, 0x2211, 0x220f, 0x03c0, 0x222b, 0x00aa, 0x00ba, 0x2126,
+    0x00e6, 0x00f8, 0x00bf, 0x00a1, 0x00ac, 0x221a, 0x0192, 0x2248, 0x2206, 0x00ab, 0x00bb, 0x2026, 0x0020, 0x00c0, 0x00c3, 0x00d5,
+    0x0152, 0x0153, 0x2013, 0x2014, 0x201c, 0x201d, 0x2018, 0x2019, 0x00f7, 0x25ca, 0x00ff, 0x0178, 0x2044, 0x00a4, 0x2039, 0x203a,
+    0xfb01, 0xfb02, 0x2021, 0x00b7, 0x201a, 0x201e, 0x2030, 0x00c2, 0x00ca, 0x00c1, 0x00cb, 0x00c8, 0x00cd, 0x00ce, 0x00cf, 0x00cc,
+    0x00d3, 0x00d4, 0xf8ff, 0x00d2, 0x00da, 0x00db, 0x00d9, 0x0131, 0x02c6, 0x02dc, 0x00af, 0x02d8, 0x02d9, 0x02da, 0x00b8, 0x02dd,
+    0x02db, 0x02c7, 0x0141, 0x0142, 0x0160, 0x0161, 0x017d, 0x017e, 0x00a6, 0x00d0, 0x00f0, 0x00dd, 0x00fd, 0x00de, 0x00fe, 0x2212,
+    0x00d7, 0x00b9, 0x00b2, 0x00b3, 0x00bd, 0x00bc, 0x00be, 0x20a3, 0x011e, 0x011f, 0x0130, 0x015e, 0x015f, 0x0106, 0x0107, 0x010c,
+    0x010d, 0x0111,
+]
+
+priv fn two(b: [u8], i: u64) -> u64 { if i + 1 < b.len() { b[i].to_u64() << 8 | b[i + 1].to_u64() } else { 0 } }
+
+priv fn four(b: [u8], i: u64) -> u64 { two(b, i) << 16 | two(b, i + 2) }
+
+/// Where a table starts, or zero.
+priv fn sfnt_table(font: [u8], name: [u8]) -> u64 {
+    for i in 0..two(font, 4) {
+        let p = 12 + i * 16
+        if p + 16 > font.len() { break }
+        if font[p..p + 4] == name { return four(font, p + 8) }
+    }
+    0
+}
+
+/// The glyph of a code in the `cmap` subtable at `p`, or zero.
+priv fn glyph_of(font: [u8], p: u64, code: u64) -> u64 {
+    match two(font, p) {
+        0 => if code < 256 && p + 6 + code < font.len() { font[p + 6 + code].to_u64() } else { 0 }
+        4 => {
+            let n = two(font, p + 6) / 2
+            for i in 0..n {
+                if code > two(font, p + 14 + i * 2) { continue }
+                let start = two(font, p + 16 + (n + i) * 2)
+                if code < start { return 0 }
+                let delta = two(font, p + 16 + (n * 2 + i) * 2)
+                let at = p + 16 + (n * 3 + i) * 2
+                let offset = two(font, at)
+                if offset == 0 { return (code + delta) & 0xffff }
+                let g = two(font, at + offset + (code - start) * 2)
+                return if g == 0 { 0 } else { (g + delta) & 0xffff }
+            }
+            0
+        }
+        6 => {
+            let first = two(font, p + 6)
+            if code >= first && code - first < two(font, p + 8) { two(font, p + 10 + (code - first) * 2) } else { 0 }
+        }
+        _ => 0
+    }
+}
+
+/// Fills in what the font itself says about codes: a symbolic `cmap` leads from the code to a glyph, and the
+/// name of the glyph in `post` to the character. Codes without a name keep what they have.
+pub fn truetype_encoding(font: [u8], mut m: CodeMap) {
+    let cmap = sfnt_table(font, b"cmap")
+    let post = sfnt_table(font, b"post")
+    if cmap == 0 || post == 0 || four(font, post) != 0x20000 { return }
+    let symbol: u64 = 0
+    let roman: u64 = 0
+    for i in 0..std.num.min(two(font, cmap + 2), 64) {
+        let p = cmap + 4 + i * 8
+        let at = cmap + four(font, p + 4)
+        match (two(font, p), two(font, p + 2)) {
+            (3, 0) => symbol = at
+            (1, 0) => roman = at
+            _ => {}
+        }
+    }
+    let count = two(font, post + 32)
+    // Where each of the font's own names starts: a length, and then the letters.
+    let names: Vec<u64> = []
+    let p = post + 34 + count * 2
+    while p < font.len() && names.len() < count {
+        names.push(p)
+        p += 1 + font[p].to_u64()
+    }
+    for c in 0..256u64 {
+        let g: u64 = 0
+        if symbol != 0 {
+            // The codes of symbolic fonts are often moved up to a private area.
+            for area in [0u64, 0xf000, 0xf100, 0xf200] {
+                g = glyph_of(font, symbol, area + c)
+                if g != 0 { break }
+            }
+        }
+        if g == 0 && roman != 0 { g = glyph_of(font, roman, c) }
+        if g == 0 || g >= count { continue }
+        let name = two(font, post + 34 + g * 2)
+        if name < 258 {
+            if MAC_GLYPHS[name] != 0 { m.put(c.to_u32(), MAC_GLYPHS[name].to_u32()) }
+        } else if name - 258 < names.len() {
+            let from = names[name - 258] + 1
+            let to = std.num.min(from + font[from - 1].to_u64(), font.len())
+            let known = m.get(c.to_u32())
+            put_glyph(mut m, c.to_u32(), std.text.from_utf8_lossy(font[from..to]))
+            // Names like `glyph12` say nothing.
+            if m.get(c.to_u32()) == 0 { m.put(c.to_u32(), known) }
+        }
+    }
+}

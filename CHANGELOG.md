@@ -24,6 +24,7 @@ Numbers like #10 are [issues](https://github.com/qnoox/bpypdf/issues).
 
 **Fixed**
 
+- Letters with accents came out wrong from TrueType fonts that do not say what their codes mean: `dØcembre` instead of `décembre`.
 - Saving a file whose page tree is missing.
 
 ## 0.1.0

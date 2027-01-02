@@ -267,7 +267,8 @@ Opening is not faster for every file. bpypdf reads all objects at once, where py
 **What behaves differently**
 
 - `encrypt()` uses AES-256. Writing RC4 is refused, because it is broken. Reading it works.
-- Spaces and line breaks in extracted text can differ. The other characters agree for 99.9% on 105 pages of pypdf's samples.
+- Extracted text has one space between words and no blank lines, where pypdf often has several. Compare `text.split()` instead of whole
+  texts: on 255 pages of pypdf's samples, 99.3% of the words are the same.
 - `reader.xmp` gives the XMP packet as bytes, for the XML parser of your choice.
 - Files with extreme sizes raise `LimitReachedError`. One stream can decode to 256 MB at most.
 

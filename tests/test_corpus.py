@@ -2,14 +2,17 @@
 
 from __future__ import annotations
 
+import difflib
 import io
 import logging
 import re
+import unicodedata
 import warnings
 from collections import Counter
 from functools import lru_cache
 from pathlib import Path
 
+import pypdfium2
 import pytest
 from PIL import ImageOps
 
@@ -102,7 +105,38 @@ def characters(text: str) -> Counter:
 #: Files where bpypdf differs on purpose, with the share of characters that is still the same.
 BETTER = {
     "multilang.pdf": 0.97,  # Flags come out as emoji.
+    "issue-4591.pdf": 0.75,  # test_accents_without_an_encoding
 }
+
+
+def gaps(text: str) -> tuple[str, list[bool]]:
+    """The letters of a text, and for each whether there is white space before it."""
+    letters, spaced, space = [], [], True
+    for c in unicodedata.normalize("NFKC", text):
+        if c.isspace() or c in "\0\xad\u200b\ufffe":
+            space = space or c != "\xad"
+        else:
+            letters.append(c)
+            spaced.append(space)
+            space = False
+    return "".join(letters), spaced
+
+
+@EACH
+def test_words_end_where_others_see_it(name):
+    """Where pypdf and PDFium agree that two letters belong together, or do not, bpypdf says the same."""
+    ours, _, expect = both(name)
+    pdfium = pypdfium2.PdfDocument(CORPUS / name, password=PASSWORDS.get(name, "asdfzxcv" if "user-password" in name else None))
+    for i, page in enumerate(ours.pages[:12]):
+        mine, here = gaps(page.extract_text())
+        votes = Counter()
+        for text in (expect[i], pdfium[i].get_textpage().get_text_bounded()):
+            theirs, there = gaps(text)
+            for a, b, size in difflib.SequenceMatcher(None, mine, theirs, autojunk=False).get_matching_blocks():
+                for k in range(1, size):
+                    votes[a + k] += here[a + k] != there[b + k]
+        wrong = [mine[max(0, k - 9) : k] + "|" + mine[k : k + 9] for k, n in votes.items() if n == 2]
+        assert not wrong, f"page {i}: {wrong}"
 
 
 @EACH
@@ -285,3 +319,9 @@ def test_tables_hold_text_of_the_page(name):
                 places = [(r, c) for x in t.cells for r in range(x.row, x.row + x.rows) for c in range(x.column, x.column + x.columns)]
                 assert len(places) == len(set(places))
                 assert all(0 <= r < len(t.rows) and 0 <= c < len(t.rows[0]) for r, c in places)
+
+
+def test_accents_without_an_encoding():
+    """pypdf and PDFium read `dØcembre` and `dÈcembre` here. The page shows what the font's own names say."""
+    page = bpypdf.PdfReader(CORPUS / "issue-4591.pdf").pages[0]
+    assert page.extract_text() == "“décembre, crème, l'eau\nÀ côté : Être, ça, où, Noël”"
