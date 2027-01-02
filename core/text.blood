@@ -28,6 +28,9 @@ pub struct PageText { pub glyphs: Vec<Glyph>, pub pool: Vec<str> }
 /// Fonts already read. It belongs to one document and forgets everything once that changes.
 pub struct FontCache { priv edits: u64, priv map: Map<u32, u32>, pub fonts: Vec<Font> }
 
+/// The document changed, but none of its fonts did.
+pub fn FontCache.keep(mut c: FontCache, d: Doc) { c.edits = d.edits }
+
 pub fn FontCache.new() -> FontCache { FontCache { edits: 0, map: Map.new(), fonts: [] } }
 
 @derive(Copy)
@@ -163,8 +166,8 @@ pub fn operations_json(src: [u8]) -> Vec<u8> fails { Error } {
     out.view_of().to_vec()
 }
 
-priv struct Reader {
-    out: PageText
+pub struct Reader {
+    pub out: PageText
     log: Log
     /// Directions to read: bit 0 for upright text, then 90, 180 and 270 degrees.
     sides: u32
@@ -178,6 +181,8 @@ priv struct Reader {
     active: Vec<u32>
     /// Open marked content: where it began and its `/ActualText`.
     marks: Vec<(u64, Option<str>)>
+    /// What to leave out while the content is written anew. Off for reading.
+    pub cut: Cut
 }
 
 /// A stretch of string bytes in a `TJ` array and the shift after it.
@@ -194,6 +199,14 @@ pub const ALL_SIDES: u32 = 15
 
 /// The same for the directions in `sides`, keeping a log. `num` may also be a form XObject.
 pub fn Doc.read_page(d: Doc, num: u32, mut cache: FontCache, sides: u32, mut log: Log) -> PageText fails { Error } {
+    let t = d.read_scope(num, mut cache, sides, std.mem.replace(mut log, Log.new(false, false)), Cut.off())?
+    let Reader { out, log: done, .. } = move t
+    log = move done
+    out
+}
+
+/// Runs the content of a page or form.
+pub fn Doc.read_scope(d: Doc, num: u32, mut cache: FontCache, sides: u32, move log: Log, move cut: Cut) -> Reader fails { Error } {
     if cache.edits != d.edits {
         cache.map.clear()
         cache.fonts.clear()
@@ -201,21 +214,20 @@ pub fn Doc.read_page(d: Doc, num: u32, mut cache: FontCache, sides: u32, mut log
     }
     let gs = State { ctm: Mat.id(), size: 0.0, spacing: 0.0, word: 0.0, stretch: 1.0, leading: 0.0, rise: 0.0, font: 0 }
     let t = Reader {
-        out: PageText { glyphs: [], pool: [] }, log: std.mem.replace(mut log, Log.new(false, false)), sides, gs, stack: [], tm: Mat.id(), line: Mat.id(), ops: 0, bytes: 0, active: [], marks: [],
+        out: PageText { glyphs: [], pool: [] }, log: move log, cut: move cut, sides, gs, stack: [], tm: Mat.id(), line: Mat.id(), ops: 0, bytes: 0, active: [], marks: [],
     }
     if d.at(num) is .Stream(s) {
         t.active.push(num)
         let src = d.decode(s, MAX_STREAM)?.bytes
         if d.get_dict(s.dict, "Resources") is .Some(res) { d.run(mut t, mut cache, src, res, 1)? }
+        else if t.cut.on { d.run(mut t, mut cache, src, d.spare_resources(), 1)? }
     } else {
         let page = d.page_dict(num)?
         let src = d.content(num)?
         if d.get_dict(page, "Resources") is .Some(res) { d.run(mut t, mut cache, src, res, 0)? }
         else { d.run(mut t, mut cache, src, Dict.new(), 0)? }
     }
-    let Reader { out, log: done, .. } = move t
-    log = move done
-    out
+    t
 }
 
 @inline
@@ -234,8 +246,9 @@ priv fn Doc.run(d: Doc, mut t: Reader, mut cache: FontCache, src: [u8], res: Dic
     let actual: Option<str> = .None
     let fonts: Map<str, u32> = Map.new()
     let p: u64 = 0
-    // Where the operands of the next operator begin.
+    // Where the operands of the next operator begin, if anyone needs to know.
     let args: u64 = 0
+    let watch = t.log.on || t.cut.on
     while p < n {
         let b = src[p]
         if is_space(b) { p += 1; continue }
@@ -266,13 +279,14 @@ priv fn Doc.run(d: Doc, mut t: Reader, mut cache: FontCache, src: [u8], res: Dic
         let op: u32 = 0
         let from = p
         while p < n && is_regular(src[p]) { op = (op & 0xffff) << 8 | src[p].to_u32(); p += 1 }
+        let back = args
+        let first = t.out.glyphs.len()
+        if watch { args = if op == 0x4249 { skip_inline_image(src, p) } else { p } }
         if t.log.on {
-            let stop = if op == 0x4249 { skip_inline_image(src, p) } else { p }
             if t.log.steps {
-                if op == 0x4249 { t.log.begin(src[from..p], src[p..stop], t.gs.ctm, t.line)? }
-                else { t.log.begin(src[from..p], src[args..from], t.gs.ctm, t.line)? }
+                if op == 0x4249 { t.log.begin(src[from..p], src[p..args], t.gs.ctm, t.line)? }
+                else { t.log.begin(src[from..p], src[back..from], t.gs.ctm, t.line)? }
             }
-            args = stop
             // BT, ET, cm, Tf, Do
             if op == 0x4254 || op == 0x4554 || op == 0x636d || op == 0x5466 || op == 0x446f { t.log.cut() }
             // Td, TD, Tm, T*, ', "
@@ -280,6 +294,7 @@ priv fn Doc.run(d: Doc, mut t: Reader, mut cache: FontCache, src: [u8], res: Dic
         }
         if p - from > 3 {
             if t.log.steps { t.log.end(t.gs.ctm, t.line) }
+            if t.cut.on { t.cut_copy(src, back, p) }
             count = 0
             continue
         }
@@ -342,9 +357,10 @@ priv fn Doc.run(d: Doc, mut t: Reader, mut cache: FontCache, src: [u8], res: Dic
             }
             // Do
             0x446f => {
-                if name.1 > name.0 && depth < 24 {
+                if name.1 > name.0 && (depth < 24 || t.cut.on) {
                     let at = name.0
-                    d.draw_form(mut t, mut cache, res, read_name(src, mut at), depth)?
+                    if t.cut.on { d.cut_draw(mut t, mut cache, res, read_name(src, mut at), depth, src, back, p)? }
+                    else { d.draw_form(mut t, mut cache, res, read_name(src, mut at), depth)? }
                 }
             }
             // gs
@@ -360,13 +376,20 @@ priv fn Doc.run(d: Doc, mut t: Reader, mut cache: FontCache, src: [u8], res: Dic
             // BMC, BDC, EMC
             0x424d43 | 0x424443 => {
                 if op == 0x424443 && actual.is_none() && name.1 > name.0 { actual = d.shared_actual_text(res, src, name.0) }
-                if t.marks.len() < 100_000 { t.marks.push((t.out.glyphs.len(), actual.take())) }
+                if t.marks.len() < 100_000 {
+                    if t.cut.on && actual.is_some() && t.cut.cover.is_none() { t.cut.cover = .Some((t.marks.len() + 1, t.out.glyphs.len())) }
+                    t.marks.push((t.out.glyphs.len(), actual.take()))
+                }
             }
-            0x454d43 => if t.marks.try_pop() is .Some(m) { if m.1 is .Some(s) { t.replace_text(m.0, s) } }
+            0x454d43 => if t.marks.try_pop() is .Some(m) {
+                if t.cut.cover is .Some(c) && t.marks.len() < c.0 { t.cut.cover = .None }
+                if m.1 is .Some(s) { t.replace_text(m.0, s) }
+            }
             // BI
             0x4249 => p = skip_inline_image(src, p)
             _ => {}
         }
+        if t.cut.on { d.cut_step(mut t, cache, res, src, back, from, p, op, text, parts, first, nums, count)? }
         if t.log.on {
             if op == 0x446f { t.log.cut() }
             if t.log.steps { t.log.end(t.gs.ctm, t.line) }
@@ -436,14 +459,14 @@ priv fn Doc.load_font(d: Doc, mut t: Reader, mut cache: FontCache, num: u32) -> 
     at
 }
 
-priv fn Doc.draw_form(d: Doc, mut t: Reader, mut cache: FontCache, res: Dict, name: str, depth: u64) fails { Error } {
+pub fn Doc.draw_form(d: Doc, mut t: Reader, mut cache: FontCache, res: Dict, name: str, depth: u64) fails { Error } {
     let .Some(all) = d.get_dict(res, "XObject") else { return }
     let num = ref_of(all, name) ?? return
     let .Stream(s) = d.at(num) else { return }
     if !is_named(s.dict, "Subtype", "Form") || t.active.contains(num) { return }
     let src = try { d.decode(s, MAX_STREAM)?.bytes } catch {
         Error.Limit(m) => fail Error.Limit(m)
-        _ => return
+        _ => { if t.cut.on { fail .Unsafe("object $num is drawn on a page and cannot be read") }; return }
     }
     let saved = t.gs
     let tm = t.tm

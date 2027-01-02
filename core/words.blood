@@ -1,0 +1,318 @@
+/// Finding words for redaction: on pages, and in any string of a document.
+namespace bpypdf
+
+/// Characters to compare, without case unless `exact`.
+priv fn fold_into(ch: u32, exact: bool, mut out: Vec<u32>) {
+    // Letters drawn as one, when a file names them by their own characters.
+    let parts: [u8] = match ch { 0xfb00 => b"ff", 0xfb01 => b"fi", 0xfb02 => b"fl", 0xfb03 => b"ffi", 0xfb04 => b"ffl", 0xfb05 | 0xfb06 => b"st", _ => b"" }
+    if !parts.is_empty() { for b in parts { out.push(b.to_u32()) }; return }
+    out.push(fold(ch, exact))
+}
+
+priv fn is_hyphen(ch: u32) -> bool { ch == '-' || ch == 0xad || ch == 0x2010 || ch == 0x2011 }
+
+pub fn Words.new(list: [str], exact: bool) -> Words {
+    let out: Vec<Vec<u32>> = []
+    for s in list {
+        let want: Vec<u32> = []
+        for c in s.chars() {
+            let v: u32 = c
+            if v == 0xad { continue }
+            if is_blank(v) { if want.len() > 0 && want[want.len() - 1] != 32 { want.push(32) } } else { fold_into(v, exact, mut want) }
+        }
+        while want.len() > 0 && want[want.len() - 1] == 32 { let _ = want.try_pop() }
+        if !want.is_empty() && want.len() <= 4096 { out.push(move want) }
+    }
+    // Longer ones first, so a name goes as a whole before a part of it does.
+    out.sort_by_key { w => 0 - w.len().to_i64() }
+    Words { list: move out, exact }
+}
+
+/// Places in `text` where a word is, as first and last index, for the first word that is there.
+priv fn Words.places(w: Words, text: [u32]) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    for want in w.list {
+        let n = want.len()
+        let i: u64 = 0
+        while i + n <= text.len() {
+            if text[i] != want[0] { i += 1; continue }
+            let k: u64 = 1
+            while k < n && text[i + k] == want[k] { k += 1 }
+            if k < n { i += 1; continue }
+            out.push((i, i + n - 1))
+            i += n
+        }
+    }
+    out
+}
+
+// ---- Strings ---------------------------------------------------------------------------------
+
+/// Folded characters of a string, and the character each came from.
+priv fn Words.fold_text(w: Words, s: [u32]) -> (Vec<u32>, Vec<u64>) {
+    let out: Vec<u32> = Vec.with_capacity(s.len())
+    let from: Vec<u64> = Vec.with_capacity(s.len())
+    for i in 0..s.len() {
+        let ch = s[i]
+        if ch == 0xad || ch == 0 { continue }
+        if is_blank(ch) { if out.len() == 0 || out[out.len() - 1] != 32 { out.push(32) } } else { fold_into(ch, w.exact, mut out) }
+        while from.len() < out.len() { from.push(i) }
+    }
+    (out, from)
+}
+
+priv fn letters_of(s: str) -> Vec<u32> { let out: Vec<u32> = []; for c in s.chars() { let v: u32 = c; out.push(v) }; out }
+
+priv fn Words.in_scalars(w: Words, s: [u32]) -> bool { let (t, _) = w.fold_text(s); !w.places(t).is_empty() }
+
+/// Whether the text holds a word, also when markup or escapes come between its letters.
+pub fn Words.in_text(w: Words, s: str) -> bool {
+    let all = letters_of(s)
+    w.in_scalars(all) || w.in_disguise(all)
+}
+
+priv fn Words.in_disguise(w: Words, all: [u32]) -> bool {
+    let tags = false
+    let codes = false
+    for c in all { if c == '<' || c == '&' { tags = true }; if c == '%' || c == '?' { codes = true } }
+    tags && (w.in_scalars(untagged(all, false)) || w.in_scalars(untagged(all, true))) || codes && w.in_scalars(unescaped(all))
+}
+
+/// Text without XML tags, each with a space in its place when `gap`, and with entities read.
+priv fn untagged(s: [u32], gap: bool) -> Vec<u32> {
+    let out: Vec<u32> = Vec.with_capacity(s.len())
+    let i: u64 = 0
+    while i < s.len() {
+        if s[i] == '<' {
+            while i < s.len() && s[i] != '>' { i += 1 }
+            i += 1
+            if gap { out.push(32) }
+            continue
+        }
+        if s[i] == '&' {
+            let name = ""
+            let k = i + 1
+            while k < s.len() && k < i + 12 && s[k] != ';' { name.push_scalar(s[k]); k += 1 }
+            if k < s.len() && s[k] == ';' {
+                let v: u32 = match name { "amp" => '&', "lt" => '<', "gt" => '>', "quot" => '"', "apos" => '\'', "nbsp" => 32, _ => entity(name) }
+                if v != 0 { out.push(v); i = k + 1; continue }
+            }
+        }
+        out.push(s[i])
+        i += 1
+    }
+    out
+}
+
+/// The character of `#65` or `#x41`, or zero.
+priv fn entity(name: str) -> u32 {
+    let b: [u8] = name
+    if b.len() < 2 || b[0] != '#' { return 0 }
+    let hex = b[1] == 'x' || b[1] == 'X'
+    let v: u32 = 0
+    for i in (if hex { 2u64 } else { 1u64 })..b.len() {
+        if hex { let h = hex_value(b[i]); if h > 15 { return 0 }; v = v * 16 + h.to_u32() }
+        else if is_digit(b[i]) { v = v * 10 + (b[i] - '0').to_u32() } else { return 0 }
+        if v > 0x10ffff { return 0 }
+    }
+    if v >= 0xd800 && v < 0xe000 { 0 } else { v }
+}
+
+/// Text with `%41` and `+` read as in a web address.
+priv fn unescaped(s: [u32]) -> Vec<u32> {
+    let bytes: Vec<u8> = Vec.with_capacity(s.len())
+    let i: u64 = 0
+    while i < s.len() {
+        let c = s[i]
+        if c == '%' && i + 2 < s.len() && s[i + 1] < 128 && s[i + 2] < 128 {
+            let a = hex_value(s[i + 1].to_u8())
+            let b = hex_value(s[i + 2].to_u8())
+            if a < 16 && b < 16 { bytes.push(a << 4 | b); i += 3; continue }
+        }
+        if c == '+' { bytes.push(' ') } else {
+            let one = ""
+            one.push_scalar(c)
+            let b: [u8] = one
+            bytes.push_bytes(b)
+        }
+        i += 1
+    }
+    letters_of(std.text.from_utf8_lossy(bytes))
+}
+
+/// The text without the words, or nothing when none is in it.
+priv fn Words.without(w: Words, s: str) -> Option<str> {
+    let all = letters_of(s)
+    let changed = false
+    // What is left can come together as a word again.
+    for _ in 0..64u64 {
+        let (text, from) = w.fold_text(all)
+        let hits = w.places(text)
+        if hits.is_empty() { break }
+        changed = true
+        let drop: Vec<bool> = Vec.filled(all.len(), false)
+        for h in hits { for i in from[h.0]..=from[h.1] { drop[i] = true } }
+        let left: Vec<u32> = []
+        for i in 0..all.len() { if !drop[i] { left.push(all[i]) } }
+        all = move left
+    }
+    if w.in_scalars(all) || w.in_disguise(all) { return .Some("") }
+    if !changed { return .None }
+    let out = ""
+    for c in all { out.push_scalar(c) }
+    .Some(out)
+}
+
+pub fn Words.in_obj(w: Words, o: Obj) -> bool {
+    match o {
+        .Str(b) => w.in_text(text_of(b))
+        .Array(xs) => { for x in xs { if w.in_obj(x) { return true } }; false }
+        .Dict(d) => w.in_dict(d)
+        .Stream(s) => w.in_dict(s.dict)
+        _ => false
+    }
+}
+
+priv fn Words.in_dict(w: Words, d: Dict) -> bool { for e in d.items { if w.in_obj(e.val) { return true } }; false }
+
+/// The object with every string cleaned. `n` counts the changed ones.
+pub fn Words.scrub(w: Words, move o: Obj, mut n: u64) -> Obj {
+    match move o {
+        .Str(b) => match w.without(text_of(b)) { .Some(t) => { n += 1; .Str(text_bytes(t)) }, .None => .Str(move b) }
+        .Array(xs) => { let out: Vec<Obj> = Vec.with_capacity(xs.len()); for x in move xs { out.push(w.scrub(move x, mut n)) }; .Array(move out) }
+        .Dict(d) => .Dict(w.scrub_dict(move d, mut n))
+        .Stream(s) => { let Stream { dict, data } = move s; .Stream(Stream { dict: w.scrub_dict(move dict, mut n), data: move data }) }
+        other => other
+    }
+}
+
+priv fn Words.scrub_dict(w: Words, move d: Dict, mut n: u64) -> Dict {
+    let out = Dict { items: Vec.with_capacity(d.items.len()) }
+    for e in move d.items { let Entry { key, val } = move e; out.items.push(Entry { key: move key, val: w.scrub(move val, mut n) }) }
+    out
+}
+
+// ---- Pages -----------------------------------------------------------------------------------
+
+/// Where the words are on a page: the characters to remove, the areas they cover, how many there are.
+pub struct Found { pub kill: Vec<bool>, pub areas: Vec<Rect>, pub count: u64 }
+
+/// A row of characters to search, each with the glyph it came from.
+priv struct Line { chars: Vec<u32>, from: Vec<u64> }
+
+/// Adds a glyph: `gap` is 0 right after the one before, 1 after a space and 2 on a new line.
+priv fn Line.add(mut l: Line, t: PageText, i: u64, gap: u8, exact: bool, join: bool) {
+    let n = l.chars.len()
+    if gap == 2 && join && n > 1 && is_hyphen(l.chars[n - 1]) && l.chars[n - 2] > 64 { let _ = l.chars.try_pop(); let _ = l.from.try_pop() }
+    else if gap > 0 && n > 0 && l.chars[n - 1] != 32 { l.chars.push(32); l.from.push(i) }
+    let ch = t.glyphs[i].ch
+    if ch == 0 || ch == 0xad && !join { return }
+    if is_blank(ch) { if l.chars.len() > 0 && l.chars[l.chars.len() - 1] != 32 { l.chars.push(32); l.from.push(i) }; return }
+    if ch >= POOL { for c in t.pool[(ch - POOL).to_u64()].chars() { let v: u32 = c; if is_blank(v) { l.chars.push(32) } else { fold_into(v, exact, mut l.chars) } } }
+    else { fold_into(ch, exact, mut l.chars) }
+    while l.from.len() < l.chars.len() { l.from.push(i) }
+}
+
+/// Finds words in the order the text is drawn and in the order it is seen, and also when they are
+/// split at the end of a line.
+pub fn PageText.find(mut t: PageText, w: Words) -> Found {
+    let n = t.glyphs.len()
+    let found = Found { kill: Vec.filled(n, false), areas: [], count: 0 }
+    if w.list.is_empty() || n == 0 { return found }
+    let turned = t.fix_rtl()
+    let gaps = t.gaps(-1.0)
+    let hyphens = false
+    for g in t.glyphs { if is_hyphen(g.ch) { hyphens = true; break } }
+    for join in [false, true] {
+        if join && !hyphens { break }
+        let l = Line { chars: Vec.with_capacity(n), from: Vec.with_capacity(n) }
+        for i in 0..n {
+            if gaps[i] == Gap.Drop { continue }
+            l.add(t, i, match gaps[i] { .Space => 1, .Line => 2, _ => 0 }, w.exact, join)
+        }
+        t.take(mut found, w, l, gaps, true)
+    }
+    let seen = t.by_sight(gaps, w.exact)
+    t.take(mut found, w, seen, gaps, false)
+    // Back to the order in which the characters are drawn.
+    for r in turned {
+        let a = r.0
+        let b = r.1
+        while a < b { let x = found.kill[a]; found.kill[a] = found.kill[b]; found.kill[b] = x; a += 1; b -= 1 }
+    }
+    found
+}
+
+/// Records the words in a line. With `whole`, what is drawn between two letters of one goes too.
+priv fn PageText.take(t: PageText, mut f: Found, w: Words, l: Line, gaps: Vec<Gap>, whole: bool) {
+    for h in w.places(l.chars) {
+        let list: Vec<u64> = []
+        if whole { for i in l.from[h.0]..=l.from[h.1] { list.push(i) } }
+        else { for k in h.0..=h.1 { if list.is_empty() || list[list.len() - 1] != l.from[k] { list.push(l.from[k]) } } }
+        let new = false
+        for i in list { if !f.kill[i] && !is_blank(t.glyphs[i].ch) && gaps[i] != Gap.Drop { new = true } }
+        for i in list { f.kill[i] = true }
+        if !new { continue }
+        f.count += 1
+        let area = Rect.new(0.0, 0.0, 0.0, 0.0)
+        let last: Option<u64> = .None
+        for i in list {
+            let g = t.glyphs[i]
+            if gaps[i] == Gap.Drop || is_blank(g.ch) || g.ch == 0 { continue }
+            if last is .Some(k) {
+                let a = t.glyphs[k]
+                let size = std.num.max(a.size, g.size).to_f64()
+                let along = (g.x - a.ex) * a.ux.to_f64() + (g.y - a.ey) * a.uy.to_f64()
+                if a.gap(g, -1.0) == Gap.Line || along > size * 2.0 || along < 0.0 - size * 2.0 { f.areas.push(area); area = g.box_of() } else { area = area.union(g.box_of()) }
+            } else { area = g.box_of() }
+            last = .Some(i)
+        }
+        if last.is_some() { f.areas.push(area) }
+    }
+}
+
+/// A stretch of glyphs without a gap.
+@derive(Copy)
+priv struct Strip { from: u64, to: u64, turn: i64, across: f64, along: f64, end: f64, size: f64 }
+
+/// Thousandths, to sort by.
+priv fn whole(v: f64) -> i64 { std.num.clamp(v * 1000.0, -1.0e12, 1.0e12).to_i64() }
+
+/// The characters line by line from top to bottom, whatever order they are drawn in.
+priv fn PageText.by_sight(t: PageText, gaps: Vec<Gap>, exact: bool) -> Line {
+    let strips: Vec<Strip> = []
+    let open = false
+    for i in 0..t.glyphs.len() {
+        let g = t.glyphs[i]
+        if gaps[i] == Gap.Drop { continue }
+        if g.ch == 0 || is_blank(g.ch) { open = false; continue }
+        if gaps[i] != Gap.None { open = false }
+        let ux = g.ux.to_f64()
+        let uy = g.uy.to_f64()
+        let end = g.ex * ux + g.ey * uy
+        if open { let n = strips.len(); strips[n - 1].to = i; strips[n - 1].end = end }
+        else {
+            let turn = std.num.clamp(ux * 16.0 + 16.5, 0.0, 33.0).to_i64() * 64 + std.num.clamp(uy * 16.0 + 16.5, 0.0, 33.0).to_i64()
+            strips.push(Strip { from: i, to: i, turn, across: g.y * ux - g.x * uy, along: g.x * ux + g.y * uy, end, size: g.size.to_f64() })
+        }
+        open = true
+    }
+    strips.sort_by_key { s => (s.turn, 0 - whole(s.across)) }
+    // Rows: as far as the baselines stay close to the first one.
+    let order: Vec<(u64, Strip)> = []
+    let row: u64 = 0
+    let first = 0.0
+    for i in 0..strips.len() {
+        let s = strips[i]
+        if i == 0 || strips[i - 1].turn != s.turn || first - s.across > std.num.max(s.size, 1.0) * 0.45 { row += 1; first = s.across }
+        order.push((row, s))
+    }
+    order.sort_by_key { o => (o.0, whole(o.1.along)) }
+    let l = Line { chars: [], from: [] }
+    for i in 0..order.len() {
+        let s = order[i].1
+        let gap: u8 = if i == 0 || order[i - 1].0 != order[i].0 { 2 } else if s.along - order[i - 1].1.end > s.size * 0.1 { 1 } else { 0 }
+        for k in s.from..=s.to { if gaps[k] != Gap.Drop { l.add(t, k, if k == s.from { gap } else { 0 }, exact, false) } }
+    }
+    l
+}

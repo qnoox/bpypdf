@@ -417,7 +417,7 @@ priv fn Doc.draw_value(mut d: Doc, f: Field, widget: u32, value: str) fails { Er
     let _ = d.set_key(widget, "AP", .Dict(move ap))
 }
 
-priv fn push_rect(mut out: std.bytes.Bytes, x: f64, y: f64, w: f64, h: f64) {
+pub fn push_rect(mut out: std.bytes.Bytes, x: f64, y: f64, w: f64, h: f64) {
     for v in [x, y, w, h] { write_real(mut out, v); out.push_byte(' ') }
     out.push_str("re ")
 }

@@ -31,6 +31,10 @@ pub enum Error {
     Unsupported(str)
     /// The caller passed a wrong argument.
     Argument(str)
+    /// Something may hold what was to be redacted, and cannot be checked or changed.
+    Unsafe(str)
+    /// The image object with this number has to be redacted, in a format the caller must convert first.
+    Picture(u32)
 }
 
 pub fn Error.message(e: Error) -> str {
@@ -41,6 +45,8 @@ pub fn Error.message(e: Error) -> str {
         .Locked => "File has not been decrypted"
         .Unsupported(m) => m.clone()
         .Argument(m) => m.clone()
+        .Unsafe(m) => m.clone()
+        .Picture(n) => "$n"
     }
 }
 

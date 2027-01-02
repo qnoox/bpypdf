@@ -29,6 +29,8 @@ priv fn code_of(e: bpypdf.Error) -> i64 {
         .Locked => -5
         .Unsupported(_) => -6
         .Argument(_) => -7
+        .Unsafe(_) => -8
+        .Picture(_) => -9
     }
 }
 
@@ -389,6 +391,17 @@ pub fn c_audit(h: u64) -> i64 { with(h) { mut s => try { bytes_of(std.json.encod
 /// Removes active content; `what` holds the `CLEAN_*` bits.
 @export("bpdf_sanitize")
 pub fn c_sanitize(h: u64, what: u32) -> i64 { with(h) { mut s => try { bytes_of(std.json.encode(s.doc.sanitize(what)?)) } } }
+
+/// Takes words, a JSON list, out of the whole document when `num` is zero, or everything in `areas`,
+/// four numbers each, out of page `num`. `fill` is the colour of the boxes, or empty for none. Flags:
+/// 1 minds the case, 2 keeps and 4 removes attachments, 8 goes on when text cannot be read.
+@export("bpdf_redact")
+pub fn c_redact(h: u64, num: u32, areas: [f64], words: [u8], fill: [f64], flags: u32) -> i64 {
+    with(h) { mut s => try {
+        let list = std.json.decode<Vec<str>>(text(words)) ?? fail bpypdf.Error.Argument("words must be a JSON list of strings")
+        bytes_of("${s.doc.redact(num, areas, list, fill, flags)?}")
+    } }
+}
 
 /// Removes text (bit 0) and images (bit 1) from a page's content.
 @export("bpdf_strip")

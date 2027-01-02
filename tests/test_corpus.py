@@ -174,6 +174,41 @@ def test_the_corpus_is_complete():
     assert len(FILES) == 76 and Path(CORPUS, "crazyones.pdf").exists()
 
 
+# Files where redaction stops because it cannot be sure.
+UNSURE = {
+    "Seige_of_Vicksburg_Sample_OCR.pdf": "JBIG2",
+    "issue-4591.pdf": "without readable characters",
+}
+
+
+@EACH
+def test_redaction(name):
+    """A word from the file is gone afterwards, for pypdf too, and the other words are still there."""
+    ours, _, _ = both(name)
+    if len(ours.pages) > 50:
+        pytest.skip("many pages")
+    texts = [p.extract_text() for p in ours.pages]
+    words = sorted({x for t in texts for x in re.findall(r"[^\W\d_]{4,}", t)})
+    if not words:
+        pytest.skip("no words")
+    word = words[len(words) // 2]
+    w = bpypdf.PdfWriter(clone_from=ours)
+    if name in UNSURE:
+        with pytest.raises(bpypdf.errors.RedactionError, match=UNSURE[name]):
+            w.redact(word, attachments="remove")
+        return
+    assert w.redact(word, attachments="remove") > 0
+    data = w.to_bytes()
+    left = [p.extract_text() for p in bpypdf.PdfReader(data).pages]
+    for text in (*left, *(p.extract_text() for p in pypdf.PdfReader(io.BytesIO(data)).pages)):
+        assert word.lower() not in re.sub(r"\s+", " ", text).lower()
+
+    def rest(all_texts):
+        return Counter(re.sub(re.escape(word), " ", " ".join(all_texts), flags=re.IGNORECASE).split())
+
+    assert sum((rest(texts) - rest(left)).values()) <= 0.01 * sum(rest(texts).values()) + 2
+
+
 @EACH
 def test_visitors(name):
     """The same commands in the same order with the same matrices, and the text in one piece."""

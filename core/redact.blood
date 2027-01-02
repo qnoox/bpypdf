@@ -1,0 +1,674 @@
+/// Redaction: taking words, or everything in an area, out of a document for good.
+///
+/// Content is run as it is for reading text, and written anew on the way. Characters, shapes and
+/// picture parts that have to go are left out, and everything else stays where it was. All changes
+/// are kept in a journal, so a document that cannot be cleaned for certain stays as it was.
+namespace bpypdf
+
+/// Comparisons between things on a page and areas.
+priv const MAX_CUT_WORK: u64 = 4_000_000_000
+
+/// Words to look for, in folded characters, each space standing for any white space.
+pub struct Words { pub list: Vec<Vec<u32>>, pub exact: bool }
+
+// ---- Rewriting content -----------------------------------------------------------------------
+
+/// A subpath: its operators in the source, and what it covers on the page.
+@derive(Copy)
+pub struct Piece {
+    from: u64, to: u64, area: Rect
+    /// A rectangle or a straight line along the page, which cannot be part of a letter.
+    plain: bool
+    /// Goes on from a path whose beginning is already written.
+    tail: bool
+    points: u64, x: f64, y: f64
+}
+
+/// Open marked content: where its operator was written, and how it reads without its texts.
+pub struct Tagged { from: u64, to: u64, bare: Option<Vec<u8>>, name: str, mcid: i64, hit: bool, gone: u64 }
+
+/// One content stream being written anew.
+pub struct Sheet {
+    pub out: Vec<u8>
+    /// Whether it says something else than the original.
+    pub changed: bool
+    pub path: Vec<Piece>
+    pub clip: Vec<(u64, u64)>
+    /// Names of the XObjects that are still drawn, and the new ones.
+    pub drawn: Set<str>
+    pub added: Vec<(str, u32)>
+    pub marks: Vec<Tagged>
+    pub fixes: Vec<(u64, u64, Vec<u8>)>
+    /// Shared property lists whose texts have to go.
+    pub stale: Vec<str>
+}
+
+pub fn Sheet.new() -> Sheet {
+    Sheet { out: [], changed: false, path: [], clip: [], drawn: Set.new(), added: [], marks: [], fixes: [], stale: [] }
+}
+
+/// What to leave out while content is read.
+pub struct Cut {
+    pub on: bool
+    /// Characters to remove, by their index in `PageText.glyphs`.
+    pub kill: Vec<bool>
+    pub areas: Vec<Rect>
+    /// The rectangle around all areas.
+    pub bound: Rect
+    /// A character goes when its middle is in an area. Otherwise it goes when an area touches it.
+    pub tight: bool
+    pub words: Words
+    pub sheet: Sheet
+    /// New objects, which get the numbers from `base` on.
+    pub made: Vec<Obj>
+    pub base: u32
+    /// Objects that were replaced by a changed copy, and all forms and images that are drawn.
+    pub swapped: Vec<u32>
+    pub drawn: Set<u32>
+    /// The form being read, or zero, and marked content that lost something.
+    pub home: u32
+    pub dirty: Vec<(u32, i64)>
+    /// Inside marked content with a replacement text: how deep, and its first character.
+    pub cover: Option<(u64, u64)>
+    /// Things removed, and characters that nobody can read.
+    pub gone: u64
+    pub blind: u64
+    /// Strings in a font that is missing.
+    pub lost: u64
+    /// Marked content whose texts have the words.
+    pub noted: u64
+    pub work: u64
+}
+
+pub fn Cut.off() -> Cut { Cut.new([], [], false, Words { list: [], exact: false }, 0, false) }
+
+pub fn Cut.new(move kill: Vec<bool>, move areas: Vec<Rect>, tight: bool, move words: Words, base: u32, on: bool) -> Cut {
+    let bound = if areas.is_empty() { Rect.new(0.0, 0.0, 0.0, 0.0) } else { areas[0] }
+    for a in areas { bound = bound.union(a) }
+    Cut {
+        on, kill: move kill, areas: move areas, bound, tight, words: move words, sheet: Sheet.new(), made: [], base, swapped: [], drawn: Set.new(),
+        home: 0, dirty: [], cover: .None, gone: 0, blind: 0, lost: 0, noted: 0, work: 0,
+    }
+}
+
+priv fn Cut.add(mut c: Cut, move o: Obj) -> u32 { c.made.push(move o); c.base + (c.made.len() - 1).to_u32() }
+
+priv fn Cut.spend(mut c: Cut, n: u64) fails { Error } {
+    c.work += n
+    if c.work > MAX_CUT_WORK { fail .Limit("too many areas to redact on one page") }
+}
+
+/// Whether the two touch. A place that is not a number counts as everywhere.
+priv fn Rect.meets(a: Rect, b: Rect) -> bool { !(a.x1 < b.x0 || a.x0 > b.x1 || a.y1 < b.y0 || a.y0 > b.y1) }
+
+priv fn Rect.holds(a: Rect, b: Rect, slack: f64) -> bool {
+    b.x0 >= a.x0 - slack && b.x1 <= a.x1 + slack && b.y0 >= a.y0 - slack && b.y1 <= a.y1 + slack
+}
+
+/// How much of `b` lies in `a`, from 0 to 1. Lines without a width count by their length.
+priv fn Rect.share(a: Rect, b: Rect) -> f64 {
+    let w = std.num.min(a.x1, b.x1) - std.num.max(a.x0, b.x0) + 0.001
+    let h = std.num.min(a.y1, b.y1) - std.num.max(a.y0, b.y0) + 0.001
+    if w <= 0.0 || h <= 0.0 { return 0.0 }
+    w * h / ((b.x1 - b.x0 + 0.001) * (b.y1 - b.y0 + 0.001))
+}
+
+/// The part of a character's box between `side` and the rest of its width, and above and below.
+priv fn Glyph.inner(g: Glyph, side: f64, level: f64) -> Rect {
+    let nx = 0.0 - g.uy.to_f64()
+    let ny = g.ux.to_f64()
+    let up = g.up.to_f64()
+    let down = g.down.to_f64()
+    let lo = down + (up - down) * level
+    let hi = up - (up - down) * level
+    let x0 = g.x + (g.ex - g.x) * side
+    let y0 = g.y + (g.ey - g.y) * side
+    let x1 = g.ex - (g.ex - g.x) * side
+    let y1 = g.ey - (g.ey - g.y) * side
+    Rect.new(x0 + nx * lo, y0 + ny * lo, x1 + nx * hi, y1 + ny * hi).union(Rect.new(x0 + nx * hi, y0 + ny * hi, x1 + nx * lo, y1 + ny * lo))
+}
+
+pub fn Cut.dead(mut c: Cut, k: u64, g: Glyph) -> bool fails { Error } {
+    let at = if c.cover is .Some(m) { m.1 } else { k }
+    if at < c.kill.len() && c.kill[at] { return true }
+    if c.areas.is_empty() { return false }
+    let b = if c.tight { g.inner(0.5, 0.5) } else { g.inner(0.1, 0.15) }
+    if !c.bound.meets(b) { return false }
+    c.spend(c.areas.len())?
+    for a in c.areas { if a.meets(b) { return true } }
+    false
+}
+
+pub fn Reader.cut_copy(mut t: Reader, src: [u8], from: u64, to: u64) {
+    t.cut.sheet.out.push_bytes(src[std.num.min(skip_space(src, from), to)..to])
+    t.cut.sheet.out.push('\n')
+}
+
+/// Writes the operator `op` at `word`, whose operands begin at `from`, as far as it stays. Called
+/// after it took effect; `first` is the number of characters there were before.
+pub fn Doc.cut_step(d: Doc, mut t: Reader, cache: FontCache, res: Dict, src: [u8], from: u64, word: u64, to: u64, op: u32, text: [u8], parts: [Part], first: u64, nums: [f64], count: u64) fails { Error } {
+    match op {
+        // m, l, c, v, y, h, re
+        0x6d | 0x6c | 0x63 | 0x76 | 0x79 | 0x68 | 0x7265 => { t.cut_line(op, skip_space(src, from), to, nums, count); return }
+        // W, W*
+        0x57 | 0x572a => if !t.cut.sheet.path.is_empty() { t.cut.sheet.clip.push((skip_space(src, from), to)); return }
+        // S, s, f, F, f*, B, B*, b, b*, n
+        0x53 | 0x73 | 0x66 | 0x46 | 0x662a | 0x42 | 0x422a | 0x62 | 0x622a | 0x6e => {
+            if t.cut.sheet.path.is_empty() { t.cut_copy(src, from, to) } else if t.cut_path(src, true)? { t.cut_copy(src, from, to) }
+            return
+        }
+        // Do was written by `cut_draw`.
+        0x446f => return
+        _ => {}
+    }
+    if !t.cut.sheet.path.is_empty() { let _ = t.cut_path(src, false)? }
+    match op {
+        // Tj, TJ, ', "
+        0x546a | 0x544a | 0x27 | 0x22 => {
+            let n = t.out.glyphs.len()
+            if t.gs.font == 0 && !text.is_empty() { t.cut.lost += 1 }
+            if t.cut.cover.is_none() && n > first {
+                let guess = cache.fonts[(t.gs.font - 1).to_u64()].guess
+                for k in first..n { if guess || t.out.glyphs[k].ch == 0 { t.cut.blind += 1 } }
+            }
+            if t.cut_show(cache, op, text, parts, first, nums, count)? { return }
+        }
+        // BMC
+        0x424d43 => t.cut.sheet.marks.push(Tagged { from: 0, to: 0, bare: .None, name: "", mcid: -1, hit: false, gone: 0 })
+        // BDC
+        0x424443 => {
+            let m = d.cut_mark(t.cut, res, src[from..word])
+            m.from = t.cut.sheet.out.len()
+            t.cut_copy(src, from, to)
+            m.to = t.cut.sheet.out.len()
+            t.cut.sheet.marks.push(move m)
+            return
+        }
+        // EMC
+        0x454d43 => t.cut.close_mark()
+        // BI
+        0x4249 => if !t.cut.areas.is_empty() {
+            let s = read_inline(src[(word + 2)..to], true)?
+            if s.dict.get("ColorSpace") is .Some(v) && v is .Name(n) && d.get_dict(res, "ColorSpace") is .Some(all) && all.get(n) is .Some(c) {
+                s.dict.set("ColorSpace", c.to_owned())
+            }
+            match d.cut_image(mut t.cut, t.gs.ctm, s, 0)? {
+                .Keep => {}
+                .Drop => return
+                .New(n) => { t.cut.draw_new(res, n); return }
+            }
+        }
+        _ => {}
+    }
+    t.cut_copy(src, from, to)
+}
+
+/// Adds a path operator to the path that is waiting to be painted.
+priv fn Reader.cut_line(mut t: Reader, op: u32, from: u64, to: u64, nums: [f64], count: u64) {
+    let m = t.gs.ctm
+    let n = t.cut.sheet.path.len()
+    if op == 0x7265 {
+        let x = arg(nums, count, 4)
+        let y = arg(nums, count, 3)
+        let w = arg(nums, count, 2)
+        let h = arg(nums, count, 1)
+        let plain = m.b == 0.0 && m.c == 0.0 || m.a == 0.0 && m.d == 0.0
+        let p = m.at(x, y)
+        t.cut.sheet.path.push(Piece { from, to, area: Rect.new(x, y, x + w, y + h).under(m), plain, tail: false, points: 4, x: p.0, y: p.1 })
+        return
+    }
+    if op == 0x68 { if n > 0 { t.cut.sheet.path[n - 1].to = to }; return }
+    // Points: three for a curve, two when one of them is given by its ends.
+    let pairs: u64 = match op { 0x63 => 3, 0x76 | 0x79 => 2, _ => 1 }
+    if op == 0x6d || n == 0 {
+        let p = m.at(arg(nums, count, pairs * 2), arg(nums, count, pairs * 2 - 1))
+        t.cut.sheet.path.push(Piece { from, to, area: Rect.new(p.0, p.1, p.0, p.1), plain: true, tail: op != 0x6d, points: 0, x: p.0, y: p.1 })
+        n = t.cut.sheet.path.len()
+    }
+    let x = t.cut.sheet.path[n - 1]
+    x.to = to
+    for i in 0..pairs {
+        let p = m.at(arg(nums, count, (pairs - i) * 2), arg(nums, count, (pairs - i) * 2 - 1))
+        x.area = x.area.union(Rect.new(p.0, p.1, p.0, p.1))
+        let dx = p.0 - x.x
+        let dy = p.1 - x.y
+        if pairs > 1 || !(dx < 0.001 && dx > -0.001 || dy < 0.001 && dy > -0.001) { x.plain = false }
+        x.x = p.0
+        x.y = p.1
+        x.points += 1
+    }
+    if x.points > 6 { x.plain = false }
+    t.cut.sheet.path[n - 1] = x
+}
+
+/// Writes the waiting path without the parts that lie in an area. `done` when it is about to be
+/// painted; true when there is something left to paint.
+priv fn Reader.cut_path(mut t: Reader, src: [u8], done: bool) -> bool fails { Error } {
+    let path = std.mem.replace(mut t.cut.sheet.path, [])
+    let clip = std.mem.replace(mut t.cut.sheet.clip, [])
+    let left: u64 = 0
+    for i in 0..path.len() {
+        let x = path[i]
+        if !x.tail && (done || i + 1 < path.len()) && t.cut.takes(x)? { t.cut.gone += 1; t.cut.sheet.changed = true; continue }
+        left += 1
+        t.cut_copy(src, x.from, x.to)
+    }
+    if left == 0 {
+        // Nothing may show through a clipping path that is gone, rather than everything.
+        if clip.is_empty() { return false }
+        t.cut.sheet.out.push_bytes(b"0 0 0 0 re\n")
+        for c in clip { t.cut_copy(src, c.0, c.1) }
+        t.cut.sheet.out.push_bytes(b"n\n")
+        return false
+    }
+    for c in clip { t.cut_copy(src, c.0, c.1) }
+    true
+}
+
+/// Whether a shape goes: a letter drawn as a shape when most of it is in an area, a plain
+/// rectangle or line only when all of it is.
+priv fn Cut.takes(mut c: Cut, x: Piece) -> bool fails { Error } {
+    if c.areas.is_empty() || !c.bound.meets(x.area) { return false }
+    c.spend(c.areas.len())?
+    for a in c.areas { if if x.plain { a.holds(x.area, 0.05) } else { a.share(x.area) > 0.5 } { return true } }
+    false
+}
+
+/// Writes a text operator without the characters that go; false when it stays as it is.
+priv fn Reader.cut_show(mut t: Reader, cache: FontCache, op: u32, text: [u8], parts: [Part], first: u64, nums: [f64], count: u64) -> bool fails { Error } {
+    let n = t.out.glyphs.len()
+    if n <= first || t.cut.areas.is_empty() && t.cut.kill.is_empty() { return false }
+    let dead: Vec<bool> = Vec.with_capacity(n - first)
+    let gone: u64 = 0
+    for k in first..n {
+        let g = t.out.glyphs[k]
+        let x = t.cut.dead(k, g)?
+        if x { gone += 1 }
+        dead.push(x)
+    }
+    if gone == 0 { return false }
+    t.cut.gone += gone
+    t.cut.sheet.changed = true
+    let f = cache.fonts[(t.gs.font - 1).to_u64()]
+    let g = t.gs
+    let out = std.bytes.Bytes.new()
+    if op == 0x22 {
+        write_real(mut out, arg(nums, count, 2))
+        out.push_str(" Tw ")
+        write_real(mut out, arg(nums, count, 1))
+        out.push_str(" Tc ")
+    }
+    if op == 0x27 || op == 0x22 { out.push_str("T* ") }
+    out.push_byte('[')
+    let keep: Vec<u8> = []
+    // How far to move before the next character, in the unit and direction of `TJ`.
+    let owed = 0.0
+    let k: u64 = 0
+    let from: u64 = 0
+    let list: Vec<Part> = if op == 0x544a && !parts.is_empty() { parts.to_vec() } else { [Part { end: text.len(), shift: 0.0 }] }
+    for x in list {
+        if x.end > from {
+            let s = text[from..x.end]
+            let i: u64 = 0
+            while i < s.len() {
+                let (code, used) = f.next_code(s, i)
+                if dead[k] {
+                    let w = if f.vertical { 1.0 } else { f.width(code) }
+                    let extra = g.spacing + (if used == 1 && code == 32 { g.word } else { 0.0 })
+                    let by = if g.size != 0.0 { (w * g.size + extra) / g.size * 1000.0 } else { 0.0 }
+                    owed += if f.vertical { by } else { 0.0 - by }
+                } else {
+                    if owed != 0.0 {
+                        if !keep.is_empty() { write_string(mut out, keep); keep.clear() }
+                        write_real(mut out, owed)
+                        owed = 0.0
+                    }
+                    keep.push_bytes(s[i..(i + used)])
+                }
+                i += used
+                k += 1
+            }
+            from = x.end
+        }
+        owed += x.shift
+    }
+    if !keep.is_empty() { write_string(mut out, keep) }
+    if owed != 0.0 { write_real(mut out, owed) }
+    out.push_str("] TJ\n")
+    t.cut.sheet.out.push_bytes(out.view_of())
+    true
+}
+
+/// What marked content may keep besides its texts.
+priv const MARK_KEYS: [str; 6] = ["MCID", "Type", "Subtype", "BBox", "Attached", "Lang"]
+
+priv fn is_mark_key(key: str) -> bool { for k in MARK_KEYS { if k == key { return true } }; false }
+
+/// Reads the operands of `BDC`.
+priv fn Doc.cut_mark(d: Doc, c: Cut, res: Dict, src: [u8]) -> Tagged {
+    let m = Tagged { from: 0, to: 0, bare: .None, name: "", mcid: -1, hit: false, gone: c.gone }
+    let tag = ""
+    let p: u64 = 0
+    let props = Dict.new()
+    while true {
+        let tok = try { next_token(src, mut p, 0, false)? } catch { _ => break }
+        match move tok {
+            .End => break
+            .Value(v) => match move v {
+                .Name(n) => if tag == "" { tag = n.clone() } else { m.name = n.clone() }
+                .Dict(x) => props = move x
+                _ => {}
+            }
+            _ => {}
+        }
+    }
+    if m.name != "" && d.get_dict(res, "Properties") is .Some(all) && d.get_dict(all, m.name) is .Some(x) { props = x.to_owned() }
+    m.mcid = d.get_int(props, "MCID") ?? -1
+    // Optional content says when to show something. It must stay, and has no text of the page.
+    if tag == "OC" { return m }
+    let rich = false
+    for e in props.items { if !is_mark_key(e.key) { rich = true; if c.words.in_obj(e.val) { m.hit = true } } }
+    if rich {
+        let s = if m.mcid >= 0 { "/$tag <</MCID ${m.mcid}>> BDC\n" } else { "/$tag BMC\n" }
+        let b: [u8] = s
+        m.bare = .Some(b.to_vec())
+    }
+    m
+}
+
+pub fn Cut.close_mark(mut c: Cut) {
+    let m = c.sheet.marks.try_pop() ?? return
+    if !m.hit && (c.gone == m.gone || m.to == 0) { return }
+    if m.hit { c.noted += 1 }
+    if m.mcid >= 0 { c.dirty.push((c.home, m.mcid)) }
+    if move m.bare is .Some(b) {
+        c.sheet.fixes.push((m.from, m.to, move b))
+        c.sheet.changed = true
+        if m.name != "" { c.sheet.stale.push(m.name) }
+    }
+}
+
+/// The finished stream.
+pub fn Sheet.finish(mut s: Sheet) -> Vec<u8> {
+    if s.fixes.is_empty() { return std.mem.replace(mut s.out, []) }
+    s.fixes.sort_by_key { f => f.0 }
+    let out: Vec<u8> = Vec.with_capacity(s.out.len())
+    let at: u64 = 0
+    for f in s.fixes {
+        if f.0 < at { continue }
+        out.push_bytes(s.out[at..f.0])
+        out.push_bytes(f.2)
+        at = f.1
+    }
+    out.push_bytes(s.out[at..])
+    out
+}
+
+/// Draws a new XObject under a name of its own.
+priv fn Cut.draw_new(mut c: Cut, res: Dict, num: u32) {
+    let n = c.sheet.added.len()
+    let name = "Rd$n"
+    if res.get("XObject") is .Some(_) { while c.sheet.drawn.contains(name) || c.sheet.taken(name) { n += 1; name = "Rd$n" } }
+    c.sheet.added.push((name.clone(), num))
+    c.sheet.out.push_bytes(b"/")
+    let b: [u8] = name
+    c.sheet.out.push_bytes(b)
+    c.sheet.out.push_bytes(b" Do\n")
+    c.sheet.changed = true
+    c.gone += 1
+}
+
+priv fn Sheet.taken(s: Sheet, name: str) -> bool {
+    for a in s.added { if a.0 == name { return true } }
+    false
+}
+
+/// `Do`: a form is written anew with what it draws, an image loses the parts in an area.
+pub fn Doc.cut_draw(d: Doc, mut t: Reader, mut cache: FontCache, res: Dict, name: str, depth: u64, src: [u8], from: u64, to: u64) fails { Error } {
+    if !t.cut.sheet.path.is_empty() { let _ = t.cut_path(src, false)? }
+    let num: u32 = if d.get_dict(res, "XObject") is .Some(all) { ref_of(all, name) ?? 0 } else { 0 }
+    let .Stream(s) = d.at(num) else { t.cut_copy(src, from, to); return }
+    if is_named(s.dict, "Subtype", "Form") {
+        // Viewers stop here too, so nobody would see what it holds.
+        if t.active.contains(num) || depth >= 24 { t.cut.sheet.changed = true; return }
+        let outer = std.mem.replace(mut t.cut.sheet, Sheet.new())
+        let home = std.mem.replace(mut t.cut.home, num)
+        d.draw_form(mut t, mut cache, res, name, depth)?
+        while !t.cut.sheet.marks.is_empty() { t.cut.close_mark() }
+        t.cut.home = home
+        let inner = std.mem.replace(mut t.cut.sheet, move outer)
+        let own = d.get_dict(s.dict, "Resources")
+        if inner.changed {
+            let dict = s.dict.clone()
+            for key in ["Filter", "DecodeParms", "Length", "F", "FFilter", "FDecodeParms", "PieceInfo", "Metadata", "OPI", "Ref", "LastModified"] { let _ = dict.remove(key) }
+            let left = if own is .Some(r) { d.cut_resources(r, inner) } else { d.cut_resources(res, inner) }
+            dict.set("Resources", .Dict(move left))
+            let n = t.cut.add(packed(move dict, inner.finish()))
+            t.cut.swapped.push(num)
+            t.cut.draw_new(res, n)
+            return
+        }
+        // A form without resources of its own uses the ones of the page.
+        if own.is_none() { for n in inner.drawn.items_view() { let _ = t.cut.sheet.drawn.insert(n.clone()) } }
+    } else if is_named(s.dict, "Subtype", "Image") && !t.cut.areas.is_empty() {
+        match d.cut_image(mut t.cut, t.gs.ctm, s, num)? {
+            .Keep => {}
+            .Drop => { t.cut.swapped.push(num); return }
+            .New(n) => { t.cut.swapped.push(num); t.cut.draw_new(res, n); return }
+        }
+    }
+    let _ = t.cut.drawn.insert(num)
+    let _ = t.cut.sheet.drawn.insert(name.clone())
+    t.cut_copy(src, from, to)
+}
+
+/// A stream object, compressed when that helps.
+pub fn packed(move dict: Dict, move data: Vec<u8>) -> Obj {
+    if data.len() > 128 {
+        let small = deflate(data, 6)
+        if small.len() < data.len() {
+            dict.set("Filter", .Name("FlateDecode"))
+            return .Stream(Stream { dict: move dict, data: .Owned(move small) })
+        }
+    }
+    .Stream(Stream { dict: move dict, data: .Owned(move data) })
+}
+
+/// The resources for a stream that was written anew: without what it no longer draws.
+pub fn Doc.cut_resources(d: Doc, res: Dict, s: Sheet) -> Dict {
+    let out = res.clone()
+    let kept = Dict.new()
+    if d.get_dict(res, "XObject") is .Some(all) {
+        // Glyphs and patterns without resources of their own may draw from these.
+        let shared = d.borrows(res)
+        for e in all.items { if shared || s.drawn.contains(e.key) { kept.set(e.key, e.val.clone()) } }
+    }
+    for a in s.added { kept.set(a.0, Obj.Ref { num: a.1, gen: 0 }) }
+    if kept.len() == 0 { let _ = out.remove("XObject") } else { out.set("XObject", .Dict(move kept)) }
+    if !s.stale.is_empty() && d.get_dict(res, "Properties") is .Some(all) {
+        let lists = all.to_owned()
+        for name in s.stale { if d.get_dict(all, name) is .Some(x) { lists.set(name, .Dict(bare_list(x))) } }
+        out.set("Properties", .Dict(move lists))
+    }
+    out
+}
+
+/// A property list without its texts.
+priv fn bare_list(x: Dict) -> Dict {
+    let out = Dict.new()
+    for e in x.items { if is_mark_key(e.key) { out.set(e.key, e.val.clone()) } }
+    out
+}
+
+/// Whether a Type 3 font or a pattern here has no resources of its own.
+priv fn Doc.borrows(d: Doc, res: Dict) -> bool {
+    if d.get_dict(res, "Font") is .Some(all) {
+        for e in all.items { if as_dict(d.resolve(e.val)) is .Some(f) && is_named(f, "Subtype", "Type3") && !f.has("Resources") { return true } }
+    }
+    if d.get_dict(res, "Pattern") is .Some(all) {
+        for e in all.items { if d.resolve(e.val) is .Stream(s) && !s.dict.has("Resources") { return true } }
+    }
+    false
+}
+
+// ---- Pictures --------------------------------------------------------------------------------
+
+priv enum Fate { Keep, Drop, New(u32) }
+
+/// What becomes of an image that `m` puts on the page.
+priv fn Doc.cut_image(d: Doc, mut c: Cut, m: Mat, s: Stream, num: u32) -> Fate fails { Error } {
+    let all = Rect.new(0.0, 0.0, 1.0, 1.0)
+    let box = all.under(m)
+    if !c.bound.meets(box) { return .Keep }
+    c.spend(c.areas.len())?
+    let det = m.a * m.d - m.b * m.c
+    let flat = !(det > 1.0e-9 || det < -1.0e-9)
+    let w = d.get_int(s.dict, "Width") ?? 0
+    let h = d.get_int(s.dict, "Height") ?? 0
+    let spots: Vec<Rect> = []
+    for a in c.areas {
+        if !a.meets(box) { continue }
+        if flat { c.sheet.changed = true; c.gone += 1; return .Drop }
+        let back = Mat {
+            a: m.d / det, b: 0.0 - m.b / det, c: 0.0 - m.c / det, d: m.a / det,
+            e: (m.c * m.f - m.d * m.e) / det, f: (m.b * m.e - m.a * m.f) / det,
+        }
+        let r = a.under(back)
+        // Images are stored from the top down.
+        let spot = Rect { x0: std.num.max(r.x0, 0.0), y0: std.num.max(1.0 - r.y1, 0.0), x1: std.num.min(r.x1, 1.0), y1: std.num.min(1.0 - r.y0, 1.0) }
+        if spot.x1 <= spot.x0 || spot.y1 <= spot.y0 { continue }
+        if spot.holds(all, 1.0e-6) { c.sheet.changed = true; c.gone += 1; return .Drop }
+        if w > 0 && h > 0 {
+            let (x0, x1) = span_of(spot.x0, spot.x1, w.to_u64())
+            let (y0, y1) = span_of(spot.y0, spot.y1, h.to_u64())
+            if x0 >= x1 || y0 >= y1 { continue }
+        }
+        spots.push(spot)
+    }
+    if spots.is_empty() { return .Keep }
+    let made = d.blacken(mut c, s, spots, num, .Picture, 0)?
+    .New(c.add(.Stream(move made)))
+}
+
+@derive(Copy, Eq)
+priv enum Role { Picture, Soft, Stencil }
+
+priv const IMAGE_KEYS: [str; 11] = ["Type", "Subtype", "Width", "Height", "ColorSpace", "BitsPerComponent", "Decode", "ImageMask", "Intent", "Interpolate", "Matte"]
+
+/// A copy of an image with the `spots` black, and solid in its masks. Fails with the object's
+/// number when its format cannot be changed here.
+priv fn Doc.blacken(d: Doc, mut c: Cut, s: Stream, spots: [Rect], num: u32, role: Role, depth: u64) -> Stream fails { Error } {
+    let x = Dict.new()
+    for key in IMAGE_KEYS { if s.dict.get(key) is .Some(v) { x.set(key, v.to_owned()) } }
+    for key in ["OC", "StructParent"] { if s.dict.get(key) is .Some(v) { x.set(key, v.to_owned()) } }
+    x.set("Type", .Name("XObject"))
+    x.set("Subtype", .Name("Image"))
+    // The masks can show the shape of what was there.
+    if depth < 3 {
+        for key in ["SMask", "Mask"] {
+            match d.get(s.dict, key) {
+                .Stream(m) => {
+                    let made = d.blacken(mut c, m, spots, ref_of(s.dict, key) ?? 0, if key == "SMask" { .Soft } else { .Stencil }, depth + 1)?
+                    x.set(key, Obj.Ref { num: c.add(.Stream(move made)), gen: 0 })
+                }
+                .Array(xs) => x.set(key, .Array(xs.clone()))
+                _ => {}
+            }
+        }
+    }
+    let got = try { d.decode(s, MAX_STREAM)? } catch {
+        Error.Limit(m) => fail Error.Limit(m)
+        _ => fail .Unsafe("a picture under an area is damaged")
+    }
+    let flip = d.get(s.dict, "Decode") is .Array(ds) && ds.len() > 1 && (as_num(d.resolve(ds[0])) ?? 0.0) > (as_num(d.resolve(ds[1])) ?? 1.0)
+    if got.codec == "DCTDecode" {
+        let turn = d.color_transform(s.dict)
+        let out = try { blacken_jpeg(got.bytes, spots, flip != (role != Role.Picture), turn)? } catch {
+            Error.Limit(m) => fail Error.Limit(m)
+            _ => fail Error.Picture(num)
+        }
+        x.set("Filter", .Name("DCTDecode"))
+        if turn is .Some(v) { let p = Dict.new(); p.set("ColorTransform", .Int(v)); x.set("DecodeParms", .Dict(move p)) }
+        return Stream { dict: move x, data: .Owned(move out) }
+    }
+    if got.codec != "" { fail Error.Picture(num) }
+    let w = std.num.max(d.get_int(s.dict, "Width") ?? 0, 0).to_u64()
+    let h = std.num.max(d.get_int(s.dict, "Height") ?? 0, 0).to_u64()
+    let stencil = d.get(s.dict, "ImageMask") is .Bool(b) && b
+    let bits = if stencil { 1u64 } else { std.num.max(d.get_int(s.dict, "BitsPerComponent") ?? 8, 0).to_u64() }
+    if !(bits == 1 || bits == 2 || bits == 4 || bits == 8 || bits == 16) || w == 0 || h == 0 || w > 1_000_000 || h > 1_000_000 {
+        fail .Unsafe("a picture under an area is damaged")
+    }
+    let top = (1u32 << bits.to_u32()) - 1
+    let dark: Vec<u32> = []
+    if stencil { dark.push(if flip != (role == Role.Stencil) { 0 } else { 1 }) }
+    else if role != Role.Picture { dark.push(if flip { 0 } else { top }) }
+    else { dark = d.dark_samples(s.dict, top, flip)? }
+    let data = move got.bytes
+    let row = (w * dark.len() * bits + 7) / 8
+    for a in spots {
+        let (x0, x1) = span_of(a.x0, a.x1, w)
+        let (y0, y1) = span_of(a.y0, a.y1, h)
+        for y in y0..y1 {
+            if (y + 1) * row > data.len() { break }
+            for px in x0..x1 {
+                for k in 0..dark.len() {
+                    let i = px * dark.len() + k
+                    if bits == 8 { data[y * row + i] = dark[k].to_u8() }
+                    else if bits == 16 { data[y * row + i * 2] = (dark[k] >> 8).to_u8(); data[y * row + i * 2 + 1] = (dark[k] & 0xff).to_u8() }
+                    else {
+                        let at = y * row + i * bits / 8
+                        let shift = (8 - bits - i * bits % 8).to_u32()
+                        data[at] = (data[at].to_u32() & (0xff - (top << shift)) | dark[k] << shift).to_u8()
+                    }
+                }
+            }
+        }
+    }
+    // Whatever follows the pixels is not part of the picture.
+    if data.len() > h * row { data.truncate(h * row) }
+    if move packed(move x, move data) is .Stream(made) { made } else { fail .Unsafe("a picture under an area is damaged") }
+}
+
+priv fn Doc.color_transform(d: Doc, x: Dict) -> Option<i64> {
+    match d.get(x, "DecodeParms") {
+        .Dict(p) => d.get_int(p, "ColorTransform")
+        .Array(ps) => if !ps.is_empty() && as_dict(d.resolve(ps[ps.len() - 1])) is .Some(p) { d.get_int(p, "ColorTransform") } else { .None }
+        _ => .None
+    }
+}
+
+/// Black in the colour space of an image, one value for each of its samples.
+priv fn Doc.dark_samples(d: Doc, x: Dict, top: u32, flip: bool) -> Vec<u32> fails { Error } {
+    let cs = d.get(x, "ColorSpace")
+    if d.color_space(cs, 0)? is .Some(s) {
+        let out: Vec<u32> = match s.kind {
+            .Gray => [0]
+            .Rgb => [0, 0, 0]
+            .Cmyk => [0, 0, 0, top]
+            .Ink => [top]
+            .Lab => [0, top / 2, top / 2]
+            .Indexed => {
+                let best: (u64, u32) = (0, 1000)
+                for i in 0..std.num.min(s.palette.len() / 3, top.to_u64() + 1) {
+                    let v = s.palette[i * 3].to_u32() + s.palette[i * 3 + 1].to_u32() + s.palette[i * 3 + 2].to_u32()
+                    if v < best.1 { best = (i, v) }
+                }
+                return [best.0.to_u32()]
+            }
+        }
+        return if flip { [top - v for v in out] } else { out }
+    }
+    // Inks with names: all of them in full.
+    if cs is .Array(xs) && xs.len() > 1 && is_name(d.resolve(xs[0]), "DeviceN") && d.resolve(xs[1]) is .Array(names) && names.len() > 0 && names.len() <= 32 {
+        return Vec.filled(names.len(), if flip { 0 } else { top })
+    }
+    fail .Unsafe("a picture under an area has colours that cannot be read")
+}
+
+pub fn is_name(o: Obj, want: str) -> bool { o is .Name(n) && n == want }
+
+/// Resources for a stream without any: the ones of the form, for the looks of its fields.
+pub fn Doc.spare_resources(d: Doc) -> Dict {
+    if d.root() is .Some(r) && d.get_dict(r, "AcroForm") is .Some(f) && d.get_dict(f, "DR") is .Some(x) { x.to_owned() } else { Dict.new() }
+}

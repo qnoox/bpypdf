@@ -37,6 +37,10 @@ class LimitReachedError(PdfReadError):
     """A safety limit stopped the operation, for example on a decompression bomb."""
 
 
+class RedactionError(PyPdfError):
+    """Something in the document cannot be redacted for certain. Nothing was changed."""
+
+
 class ClosedError(PyPdfError):
     """The document was closed, or lost to an earlier `BloodTrapError`."""
 

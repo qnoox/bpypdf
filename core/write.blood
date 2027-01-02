@@ -126,7 +126,7 @@ pub fn Doc.reachable(d: Doc) -> Vec<u64> {
     out
 }
 
-priv fn collect_refs(o: Obj, mut out: Vec<u32>) {
+pub fn collect_refs(o: Obj, mut out: Vec<u32>) {
     match o {
         .Ref { num, .. } => out.push(num)
         .Array(xs) => for x in xs { collect_refs(x, mut out) }

@@ -25,6 +25,25 @@ def tolerate(act) -> None:
         pass
 
 
+def hide(r: PdfReader) -> None:
+    """Redacts a word and an area. It may refuse, but never find the word itself when it is done."""
+    words = [x for p in r.pages[:5] for x in p.extract_words() if len(x.text) > 3]
+    for call in (
+        lambda w: w.redact(words[len(words) // 2].text, attachments="remove", unreadable="keep"),
+        lambda w: w.pages[0].redact([words[0].rect, (100, 100, 300, 300)], attachments="keep", unreadable="keep"),
+    ):
+        w = PdfWriter(clone_from=r)
+        refused = ""
+        try:
+            call(w)
+        except IndexError:
+            return
+        except errors.RedactionError as e:
+            refused = str(e)
+        assert "still be found" not in refused and "could not be removed" not in refused
+        w.to_bytes()
+
+
 def use(data: bytes) -> None:
     """Runs everything a reader and writer can do. Only documented errors may come out."""
     r = PdfReader(data)
@@ -56,6 +75,7 @@ def use(data: bytes) -> None:
     w.flatten()
     w.sanitize()
     w.compress_identical_objects()
+    hide(r)
     w.remove_images()
     w.remove_text()
     for compact in (False, True):

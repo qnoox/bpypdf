@@ -187,6 +187,19 @@ def sanitize(args: argparse.Namespace) -> None:
         print(f"removed {kind}: {count}", file=sys.stderr)
 
 
+def redact(args: argparse.Namespace) -> int:
+    w = PdfWriter(clone_from=_open(args.file, args))
+    count = w.redact(
+        args.text,
+        case_sensitive=args.case_sensitive,
+        attachments=args.attachments,
+        unreadable="keep" if args.keep_unreadable else "error",
+    )
+    _save(w, args.output)
+    print(f"redacted {count} {'place' if count == 1 else 'places'}", file=sys.stderr)
+    return 0 if count else 1
+
+
 def images(args: argparse.Namespace) -> None:
     r = _open(args.file, args)
     folder = Path(args.output)
@@ -243,6 +256,11 @@ def _parser() -> argparse.ArgumentParser:
     c = command(sanitize, "Remove scripts, actions, attached files and multimedia.", output="the PDF to write")
     c.add_argument("--links", action="store_true", help="remove web links too")
     c.add_argument("--metadata", action="store_true", help="remove metadata too")
+    c = command(redact, "Take text out of a PDF for good. Exits with 1 if it was not found.", output="the PDF to write")
+    c.add_argument("text", nargs="+", help="what to remove; quote a phrase")
+    c.add_argument("--case-sensitive", action="store_true")
+    c.add_argument("--attachments", choices=("error", "remove", "keep"), default="error", help="what to do with attached files")
+    c.add_argument("--keep-unreadable", action="store_true", help="go on when some text cannot be read")
     command(images, "Save the images.", output="the folder to write to", pages=True)
     return p
 

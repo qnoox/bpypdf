@@ -32,7 +32,7 @@ pub struct Doc {
     pub lock: Option<Lock>
     pub rnd: Entropy
     /// Documents that objects were copied from.
-    priv imports: Vec<Import>
+    pub imports: Vec<Import>
     /// Content streams after which the graphics state is back to its start.
     priv closed: Set<u32>
     /// Bookmarks added as closed.

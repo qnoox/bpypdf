@@ -7,10 +7,11 @@ import math
 import re
 from collections.abc import Iterable, Iterator, Sequence
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any, overload
+from typing import TYPE_CHECKING, Any, Literal, overload
 
 from . import errors
 from ._engine import Document, floats
+from ._redact import Files, Fill, redact
 from ._visit import TextRequest, Visitor
 from .generic import (
     ArrayObject,
@@ -441,6 +442,23 @@ class PageObject(DictionaryObject):
     def remove_images(self) -> None:
         """Removes all images from the content and the file."""
         self._document.call("strip", self._num, 2)
+
+    def redact(
+        self,
+        areas: Iterable[Sequence[float]],
+        *,
+        fill: Fill = (0, 0, 0),
+        attachments: Files = "error",
+        unreadable: Literal["error", "keep"] = "error",
+    ) -> int:
+        """Takes everything in some areas out of the page for good, and gives the number of characters.
+
+        An area is `(x0, y0, x1, y1)` in points, such as `SearchResult.rects` has. Characters that it
+        touches go, and so do shapes and parts of pictures under it. Annotations and form fields that
+        it touches go as a whole. Nothing outside the page changes: bookmarks and metadata can still
+        have the same text, which `PdfWriter.redact` finds. See there for the options.
+        """
+        return redact(self._document, self._num, areas, [], fill, attachments, unreadable)
 
     @property
     def images(self) -> ImageList:

@@ -326,7 +326,7 @@ priv fn Doc.keep(mut d: Doc, i: u64, move x: Parsed, encrypt: u32) {
     d.objs[i] = move obj
 }
 
-priv fn is_named(d: Dict, key: str, want: str) -> bool { d.get(key) is .Some(v) && v is .Name(n) && n == want }
+pub fn is_named(d: Dict, key: str, want: str) -> bool { d.get(key) is .Some(v) && v is .Name(n) && n == want }
 
 /// `/Filter /Crypt` without a name means the stream is not encrypted.
 priv fn has_identity_crypt(d: Dict) -> bool {

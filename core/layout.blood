@@ -3,10 +3,10 @@ namespace bpypdf
 
 /// What separates a character from the one before it.
 @derive(Copy, Eq)
-priv enum Gap { None, Space, Line, Drop }
+pub enum Gap { None, Space, Line, Drop }
 
 @inline
-priv fn is_blank(ch: u32) -> bool { ch == 32 || ch == 0xa0 || ch >= 0x2000 && ch <= 0x200b || ch == 0x3000 || ch >= 9 && ch <= 13 }
+pub fn is_blank(ch: u32) -> bool { ch == 32 || ch == 0xa0 || ch >= 0x2000 && ch <= 0x200b || ch == 0x3000 || ch >= 9 && ch <= 13 }
 
 /// Hebrew, Arabic and the other right-to-left letters.
 @inline
@@ -15,7 +15,7 @@ priv fn is_rtl(ch: u32) -> bool {
 }
 
 /// `space` is the width of a space in thousandths of the font size, or negative to go by the font.
-priv fn Glyph.gap(a: Glyph, b: Glyph, space: f64) -> Gap {
+pub fn Glyph.gap(a: Glyph, b: Glyph, space: f64) -> Gap {
     let ux = a.ux.to_f64()
     let uy = a.uy.to_f64()
     if ux * b.ux.to_f64() + uy * b.uy.to_f64() < 0.9 { return .Line }
@@ -40,7 +40,7 @@ priv fn Glyph.gap(a: Glyph, b: Glyph, space: f64) -> Gap {
 }
 
 /// Marks where words and lines begin, and drops text drawn twice to look bold.
-priv fn PageText.gaps(t: PageText, space: f64) -> Vec<Gap> {
+pub fn PageText.gaps(t: PageText, space: f64) -> Vec<Gap> {
     let out: Vec<Gap> = Vec.with_capacity(t.glyphs.len())
     let last: u64 = 0
     let have = false
@@ -87,8 +87,10 @@ priv fn PageText.push_char(t: PageText, mut out: str, ch: u32) {
     out.push_scalar(ch)
 }
 
-/// Right-to-left words that are drawn from left to right are turned into reading order.
-pub fn PageText.fix_rtl(mut t: PageText) {
+/// Right-to-left words that are drawn from left to right are turned into reading order. Gives the
+/// stretches that were turned around, as first and last index.
+pub fn PageText.fix_rtl(mut t: PageText) -> Vec<(u64, u64)> {
+    let turned: Vec<(u64, u64)> = []
     let n = t.glyphs.len()
     let i: u64 = 0
     while i < n {
@@ -109,6 +111,7 @@ pub fn PageText.fix_rtl(mut t: PageText) {
         }
         let lo = i
         let hi = end - 1
+        if lo < hi { turned.push((lo, hi)) }
         while lo < hi {
             let x = t.glyphs[lo]
             t.glyphs[lo] = t.glyphs[hi]
@@ -118,6 +121,7 @@ pub fn PageText.fix_rtl(mut t: PageText) {
         }
         i = end
     }
+    turned
 }
 
 /// The page as plain text, in the order it is drawn. `at` gets the place in the text where each
@@ -276,7 +280,7 @@ pub struct Hit {
     pub rects: Vec<Vec<f64>>
 }
 
-priv fn fold(ch: u32, exact: bool) -> u32 {
+pub fn fold(ch: u32, exact: bool) -> u32 {
     if exact { return ch }
     if ch < 128 { return if ch >= 'A' && ch <= 'Z' { ch + 32 } else { ch } }
     let .Some(c) = std.text.Char.check(ch) else { return ch }
@@ -362,7 +366,7 @@ pub fn Doc.text(d: Doc, num: u32, mut cache: FontCache, o: TextOptions) -> str f
         if o.level { t.glyphs = [g for g in t.glyphs if g.ux > 0.999] }
         return t.layout(o)
     }
-    t.fix_rtl()
+    let _ = t.fix_rtl()
     let at: Vec<u64> = []
     t.plain(t.gaps(o.space), [], mut at)
 }
@@ -372,7 +376,7 @@ pub fn Doc.text(d: Doc, num: u32, mut cache: FontCache, o: TextOptions) -> str f
 pub fn Doc.visit(d: Doc, num: u32, mut cache: FontCache, o: TextOptions, steps: bool) -> Vec<u8> fails { Error } {
     let log = Log.new(true, steps)
     let t = d.read_page(num, mut cache, o.sides, mut log)?
-    t.fix_rtl()
+    let _ = t.fix_rtl()
     let gaps = t.gaps(o.space)
     // A run that only might begin a line joins the one before it when it does not.
     let runs: Vec<Run> = []
@@ -417,7 +421,7 @@ pub struct PageWords { pub fonts: Vec<str>, pub words: Vec<Word> }
 
 pub fn Doc.page_words(d: Doc, num: u32, mut cache: FontCache) -> PageWords fails { Error } {
     let t = d.page_text(num, mut cache)?
-    t.fix_rtl()
+    let _ = t.fix_rtl()
     PageWords { words: t.words(), fonts: [f.name.clone() for f in cache.fonts] }
 }
 
@@ -428,7 +432,7 @@ pub fn Doc.search(d: Doc, query: str, from: u64, to: u64, limit: u64, exact: boo
     for i in from..std.num.max(std.num.min(to, d.pages.len()), from) {
         if out.len() >= limit { break }
         let t = d.page_text(d.pages[i], mut cache)?
-        t.fix_rtl()
+        let _ = t.fix_rtl()
         t.search(i, query, exact, mut out, limit)
     }
     out

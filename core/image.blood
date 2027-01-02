@@ -123,18 +123,18 @@ priv fn Doc.export(d: Doc, s: Stream) -> File fails { Error } {
 // ---- Pixels to PNG ---------------------------------------------------------------------------
 
 /// How samples become colours.
-priv struct Space {
+pub struct Space {
     /// Samples per pixel.
-    n: u64
-    kind: Paint
+    pub n: u64
+    pub kind: Paint
     /// RGB entries of an indexed space.
-    palette: Vec<u8>
+    pub palette: Vec<u8>
 }
 
 @derive(Copy, Eq)
-priv enum Paint { Gray, Rgb, Cmyk, Indexed, Ink, Lab }
+pub enum Paint { Gray, Rgb, Cmyk, Indexed, Ink, Lab }
 
-priv fn Doc.color_space(d: Doc, o: Obj, depth: u64) -> Option<Space> fails { Error } {
+pub fn Doc.color_space(d: Doc, o: Obj, depth: u64) -> Option<Space> fails { Error } {
     let plain = fn_space(1, .Gray)
     match d.resolve(o) {
         .Name(n) => match n {

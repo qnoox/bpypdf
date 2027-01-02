@@ -67,10 +67,13 @@ A mistake here leaks secrets, so this has the strictest rules:
 - **No old versions.** bpypdf always writes a new file, so earlier revisions inside the PDF are gone.
 - **It checks itself.** After redacting, it searches the whole result for the words again.
 - **It fails when it is not sure.** Text in a font that cannot be decoded, or an attachment, cannot be searched, so it raises `RedactionError`
-  and names the reason. Nothing is written.
+  and names the reason. The document stays as it was. `unreadable="keep"` goes on without checking such text.
+- **It says what it cannot do.** It does not read pictures, and does not find words that run over a page break. The box shows how wide the word
+  was, so a guess is possible. Redacting an area does not change bookmarks or metadata.
+- **On the command line:** `bpypdf redact letter.pdf "Ada Lovelace" -o redacted.pdf`. It exits with 1 when nothing was found.
 
 **Tests.** After each redaction: bpypdf, pypdf and PDFium all fail to find the words; they are not in any decoded stream or string of the
-file; outside the box, the page looks the same in PDFium, pixel for pixel. Text split over several commands, kerned, rotated, in reused parts and in
+file; outside the box, the page looks the same in PDFium, apart from rounding. Text split over several commands, kerned, rotated, in reused parts and in
 each kind of font. Then a fuzz run that redacts random words in the sample files.
 
 ## 5. Tables

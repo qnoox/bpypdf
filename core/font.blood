@@ -76,6 +76,8 @@ pub struct Font {
     pub text: CodeMap
     /// Codes are UTF-16BE themselves, used where `text` has no entry.
     pub utf16: bool
+    /// The file does not say which characters the codes stand for, so the text is only likely.
+    pub guess: bool
     /// Character code to CID, when the CMap is embedded. Empty means they are equal.
     pub cids: Vec<u32>
     /// Widths in text space units (1.0 is one em), by code for simple fonts and by CID otherwise.
@@ -241,7 +243,7 @@ pub fn core_width(table: u64, c: u64) -> f64 {
 
 pub fn Doc.read_font(d: Doc, x: Dict) -> Font fails { Error } {
     let f = Font {
-        name: plain_name(d.get_text(x, "BaseFont")), wide: false, spaces: [], text: CodeMap.new(), utf16: false, cids: [],
+        name: plain_name(d.get_text(x, "BaseFont")), wide: false, spaces: [], text: CodeMap.new(), utf16: false, guess: false, cids: [],
         widths: [], missing: 0.0, vertical: false, ascent: 0.75, descent: -0.25, space: 0.0,
     }
     let kind = d.get_name(x, "Subtype")
@@ -280,6 +282,8 @@ priv fn Doc.read_simple_font(d: Doc, x: Dict, kind: str, mut f: Font) fails { Er
         d.read_metrics(desc, mut f)
         symbolic = ((d.get_int(desc, "Flags") ?? 0) & 4) != 0
         if f.text.table.is_empty() && !x.has("Encoding") && d.get(desc, "FontFile") is .Stream(s) { file = d.soft_decode(s)? }
+        // The codes follow the font file, in a format that is not read here.
+        f.guess = f.text.table.is_empty() && !x.has("Encoding") && (desc.has("FontFile2") || desc.has("FontFile3"))
     }
     let core = core_font(f.name)
     d.simple_encoding(x, core, file, mut f)
@@ -370,6 +374,7 @@ priv fn Doc.read_wide_font(d: Doc, x: Dict, mut f: Font) fails { Error } {
         .Name(n) => {
             f.vertical = n.ends_with("-V")
             f.utf16 = n.contains("UCS2") || n.contains("UTF16") || n.starts_with("Identity")
+            f.guess = f.text.table.is_empty() && n.starts_with("Identity")
         }
         .Stream(s) => {
             let src = d.soft_decode(s)?
@@ -379,7 +384,7 @@ priv fn Doc.read_wide_font(d: Doc, x: Dict, mut f: Font) fails { Error } {
             f.cids = cids.table.clone()
             f.vertical = (d.get_int(s.dict, "WMode") ?? 0) == 1
         }
-        _ => f.utf16 = true
+        _ => { f.utf16 = true; f.guess = f.text.table.is_empty() }
     }
     f.missing = 1.0
     let .Array(kids) = d.get(x, "DescendantFonts") else { return }

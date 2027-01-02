@@ -145,7 +145,8 @@ pub fn Doc.sync_pages(mut d: Doc) fails { Error } {
     if !d.moved { return }
     let root = ref_of(d.trailer, "Root") ?? fail .Malformed("no document catalog")
     let tree = if d.root() is .Some(r) { ref_of(r, "Pages") ?? 0 } else { 0 }
-    if tree == 0 {
+    // The catalog can also point to an object that the file does not have.
+    if d.slot(tree).is_none() {
         tree = d.add(.Null)?
         let _ = d.set_key(root, "Pages", Obj.Ref { num: tree, gen: 0 })
     }
@@ -166,7 +167,7 @@ pub fn Doc.sync_pages(mut d: Doc) fails { Error } {
 // ---- Content ---------------------------------------------------------------------------------
 
 /// The page's content streams as a list of references or null.
-priv fn Doc.content_parts(d: Doc, page: Dict) -> Vec<Obj> {
+pub fn Doc.content_parts(d: Doc, page: Dict) -> Vec<Obj> {
     let .Some(c) = page.get("Contents") else { return [] }
     match d.resolve(c) {
         .Array(xs) => xs.clone()
@@ -215,7 +216,7 @@ pub fn Doc.set_content(mut d: Doc, num: u32, move data: Vec<u8>) fails { Error }
 }
 
 /// Counts `q` and `Q`: how many states the content closes without opening, and leaves open.
-priv fn balance(src: [u8]) -> (u64, u64) fails { Error } {
+pub fn balance(src: [u8]) -> (u64, u64) fails { Error } {
     let p: u64 = 0
     let open: u64 = 0
     let extra: u64 = 0

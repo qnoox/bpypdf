@@ -68,7 +68,13 @@ _CALLS: dict[str, tuple[Any, ...]] = {
     "audit": (),
     "sanitize": (_n,),
     "strip": (_n, _n),
+    "redact": (_n, *_F64, *_BUF, *_F64, _n),
 }
+
+
+class PictureError(errors.RedactionError):
+    """The image object with this number must be converted before it can be redacted."""
+
 
 _ERRORS: dict[int, type[errors.PyPdfError]] = {
     -2: errors.PdfStreamError,
@@ -76,6 +82,8 @@ _ERRORS: dict[int, type[errors.PyPdfError]] = {
     -4: errors.LimitReachedError,
     -5: errors.FileNotDecryptedError,
     -6: errors.PdfReadError,
+    -8: errors.RedactionError,
+    -9: PictureError,
 }
 
 _SUFFIX = {"win32": "dll", "darwin": "dylib"}.get(sys.platform, "so")

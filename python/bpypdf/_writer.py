@@ -6,13 +6,14 @@ import json
 import os
 from collections.abc import Iterable, Mapping
 from pathlib import Path
-from typing import IO, TYPE_CHECKING, Any
+from typing import IO, TYPE_CHECKING, Any, Literal
 
 from . import errors
 from ._common import PdfDocument, StrByteType, page_indices
 from ._engine import Document, floats, indices
 from ._page import PageObject
 from ._reader import PdfReader
+from ._redact import Files, Fill, redact
 from .constants import UserAccessPermissions
 from .generic import (
     ArrayObject,
@@ -495,6 +496,31 @@ class PdfWriter(PdfDocument):
         }
         what = sum(_CLEAN[k] for k, on in chosen.items() if on)
         return {r["kind"]: r["count"] for r in self._doc.json("sanitize", what)}
+
+    def redact(
+        self,
+        text: str | Iterable[str],
+        *,
+        case_sensitive: bool = False,
+        fill: Fill = (0, 0, 0),
+        attachments: Files = "error",
+        unreadable: Literal["error", "keep"] = "error",
+    ) -> int:
+        """Takes words out of the whole document for good, and gives the number of places.
+
+        The characters are removed from the pages, and from everything else that can repeat them:
+        annotations, form fields, bookmarks, metadata, and texts for screen readers. Where they were
+        on a page, a box is drawn in the colour `fill`, or nothing if it is `None`. Pictures lose
+        what is under the box. After that the whole document is searched again.
+
+        Like `search`, this finds text, not what a picture shows. If something cannot be checked it
+        raises `RedactionError` and changes nothing:
+
+        - The document has attachments. `attachments="remove"` removes them, `"keep"` leaves them.
+        - There is text in a font without readable characters. `unreadable="keep"` leaves it.
+        """
+        words = [text] if isinstance(text, str) else list(text)
+        return redact(self._doc, 0, (), words, fill, attachments, unreadable, case_sensitive)
 
     def encrypt(
         self,

@@ -1,0 +1,513 @@
+/// Redaction of a document: pages, and everything else in the file that can repeat their text.
+namespace bpypdf
+
+/// How often a page is cleaned before giving up on it.
+priv const MAX_ROUNDS: u64 = 5
+
+pub const REDACT_EXACT: u32 = 1
+pub const REDACT_KEEP_FILES: u32 = 2
+pub const REDACT_DROP_FILES: u32 = 4
+pub const REDACT_TRUST: u32 = 8
+
+priv struct Job {
+    words: Words
+    /// Colour of the boxes, or none.
+    fill: Option<[f64; 3]>
+    /// Go on when there is text that cannot be read.
+    trust: bool
+    cache: FontCache
+    /// Objects as they were, to put back when something fails, and how many there were.
+    journal: Vec<(u32, Obj)>
+    objs: u64
+    index: u64
+    trailer: Dict
+    /// Forms and images with a changed copy, and everything that pages still draw.
+    swapped: Set<u32>
+    drawn: Set<u32>
+    /// Marked content that lost something: the page or form it is in, and its number.
+    dirty: Set<(u32, i64)>
+}
+
+/// Removes words everywhere in the document, or with `page` everything in `areas` of that page.
+/// Gives how many places were cleaned. When it fails, the document is as it was before.
+pub fn Doc.redact(mut d: Doc, page: u32, areas: [f64], words: [str], fill: [f64], flags: u32) -> u64 fails { Error } {
+    d.need_open()?
+    let w = Words.new(words, (flags & REDACT_EXACT) != 0)
+    let list: Vec<Rect> = []
+    if page == 0 {
+        if w.list.is_empty() || w.list.len() != words.len() { fail .Argument("nothing to redact: the text is empty or too long") }
+    } else {
+        if areas.is_empty() || areas.len() % 4 != 0 { fail .Argument("an area is four numbers below a billion") }
+        for i in 0..(areas.len() / 4) {
+            let r = Rect.new(areas[i * 4], areas[i * 4 + 1], areas[i * 4 + 2], areas[i * 4 + 3])
+            for k in 0..4u64 { if !(areas[i * 4 + k] > -1.0e9 && areas[i * 4 + k] < 1.0e9) { fail .Argument("an area is four numbers below a billion") } }
+            list.push(r)
+        }
+        let _ = d.page_dict(page)?
+    }
+    let files = d.has_files()
+    if files && (flags & (REDACT_KEEP_FILES | REDACT_DROP_FILES)) == 0 {
+        fail .Unsafe("the document has attachments, which can hold the same text; say whether to remove or keep them")
+    }
+    let j = Job {
+        words: move w, fill: if fill.len() == 3 { .Some([fill[0], fill[1], fill[2]]) } else { .None }, trust: (flags & REDACT_TRUST) != 0,
+        cache: FontCache.new(), journal: [], objs: d.objs.len(), index: d.index.len(), trailer: d.trailer.clone(), swapped: Set.new(),
+        drawn: Set.new(), dirty: Set.new(),
+    }
+    let done: Result<u64, Error> = try { if page == 0 { d.redact_words(mut j)? } else { d.redact_areas(mut j, page, list)? } }
+    match move done {
+        .Err(e) => { d.undo(move j); fail e }
+        .Ok(n) => {
+            d.edits += 1
+            // Copies made earlier of other documents' objects may have changed.
+            d.imports.clear()
+            if files && (flags & REDACT_DROP_FILES) != 0 { let _ = d.sanitize(CLEAN_FILES)? }
+            n
+        }
+    }
+}
+
+priv fn Doc.undo(mut d: Doc, move j: Job) {
+    let back = move j
+    while move back.journal.try_pop() is .Some(x) { let (num, old) = move x; if d.slot(num) is .Some(i) { d.objs[i] = move old } }
+    d.objs.truncate(back.objs)
+    d.nums.truncate(back.objs)
+    d.gens.truncate(back.objs)
+    d.index.truncate(back.index)
+    d.trailer = std.mem.replace(mut back.trailer, Dict.new())
+    d.edits += 1
+}
+
+priv fn Doc.swap(mut d: Doc, mut j: Job, num: u32, move o: Obj) {
+    let .Some(i) = d.slot(num) else { return }
+    let old = std.mem.replace(mut d.objs[i], move o)
+    j.journal.push((num, move old))
+    d.edits += 1
+    // Fonts stay as they are, so what was read from them is still right.
+    j.cache.keep(d)
+}
+
+priv fn Doc.has_files(d: Doc) -> bool {
+    for i in d.reachable() {
+        match d.objs[i] {
+            .Dict(x) => if x.has("EF") || x.has("EmbeddedFiles") { return true }
+            .Stream(s) => if is_named(s.dict, "Type", "EmbeddedFile") { return true }
+            _ => {}
+        }
+    }
+    false
+}
+
+// ---- One page or form ------------------------------------------------------------------------
+
+/// Reads a page or form and looks for the words.
+priv struct Findings { found: Found, noted: u64, changed: bool, blind: u64, lost: u64, drawn: Set<u32> }
+
+priv fn Doc.look(d: Doc, mut j: Job, num: u32) -> Findings fails { Error } {
+    let w = Words { list: j.words.list.clone(), exact: j.words.exact }
+    let t = d.read_scope(num, mut j.cache, ALL_SIDES, Log.new(false, false), Cut.new([], [], true, move w, 0, true))?
+    while !t.cut.sheet.marks.is_empty() { t.cut.close_mark() }
+    let Reader { out, cut, .. } = move t
+    Findings { found: out.find(j.words), noted: cut.noted, changed: cut.sheet.changed, blind: cut.blind, lost: cut.lost, drawn: move cut.drawn }
+}
+
+/// Writes a page or form without the characters in `kill` and everything in `areas`, and with boxes
+/// over the areas.
+priv fn Doc.clean(mut d: Doc, mut j: Job, num: u32, move kill: Vec<bool>, areas: [Rect], tight: bool) fails { Error } {
+    let w = Words { list: j.words.list.clone(), exact: j.words.exact }
+    let t = d.read_scope(num, mut j.cache, ALL_SIDES, Log.new(false, false), Cut.new(move kill, areas.to_vec(), tight, move w, d.index.len().to_u32(), true))?
+    while !t.cut.sheet.marks.is_empty() { t.cut.close_mark() }
+    let Reader { cut, .. } = move t
+    if cut.lost > 0 && !j.trust { fail .Unsafe("there is text in a font that the file does not have") }
+    let boxes = j.fill.is_some() && !areas.is_empty()
+    if !cut.sheet.changed && !boxes { return }
+    for m in cut.dirty { let _ = j.dirty.insert((if m.0 == 0 { num } else { m.0 }, m.1)) }
+    for n in cut.swapped { let _ = j.swapped.insert(n) }
+    for o in move cut.made { let _ = d.add(move o)? }
+
+    let old = if as_dict(d.at(num)) is .Some(x) { x.to_owned() } else { return }
+    let is_form = d.at(num) is .Stream(_)
+    let res = if d.get_dict(old, "Resources") is .Some(r) { r.to_owned() } else if is_form { d.spare_resources() } else { Dict.new() }
+    let left = d.cut_resources(res, cut.sheet)
+    let code = cut.sheet.finish()
+    let (extra, open) = balance(code)?
+    let out = std.bytes.Bytes.new()
+    for _ in 0..=extra { out.push_str("q\n") }
+    out.push_bytes(code)
+    for _ in 0..=open { out.push_str("\nQ") }
+    out.push_byte('\n')
+    // A pattern without colours of its own must not set any.
+    if j.fill is .Some(c) && boxes && !old.has("PatternType") {
+        out.push_str("/Artifact BMC\nq ")
+        for v in c { write_real(mut out, v); out.push_byte(' ') }
+        out.push_str("rg\n")
+        for a in areas { push_rect(mut out, a.x0, a.y0, a.x1 - a.x0, a.y1 - a.y0); out.push_str("f\n") }
+        out.push_str("Q\nEMC\n")
+    }
+    let next = old.clone()
+    // Private data of other programs, and small pictures of the page.
+    for key in ["PieceInfo", "Thumb", "LastModified"] { let _ = next.remove(key) }
+    next.set("Resources", .Dict(move left))
+    if is_form {
+        for key in ["Filter", "DecodeParms", "Length", "F", "FFilter", "FDecodeParms", "Metadata", "OPI", "Ref"] { let _ = next.remove(key) }
+        d.swap(mut j, num, packed(move next, out.into_vec()))
+    } else {
+        next.set("Contents", Obj.Ref { num: d.add(packed(Dict.new(), out.into_vec()))?, gen: 0 })
+        d.swap(mut j, num, .Dict(move next))
+    }
+}
+
+/// What is replaced by a changed copy and no longer drawn by any page goes, even when a list of
+/// resources still names it.
+priv fn Doc.drop_orphans(mut d: Doc, mut j: Job) fails { Error } {
+    let left: Vec<u32> = []
+    for i in d.reachable() { if j.swapped.contains(d.nums[i]) { left.push(d.nums[i]) } }
+    if left.is_empty() { return }
+    for p in d.pages.clone() { let l = d.look(mut j, p)?; for n in l.drawn.items_view() { let _ = j.drawn.insert(n) } }
+    for i in d.reachable() {
+        let num = d.nums[i]
+        if j.swapped.contains(num) || !is_content(d.objs[i]) { continue }
+        let l = d.look(mut j, num)?
+        for n in l.drawn.items_view() { let _ = j.drawn.insert(n) }
+    }
+    for n in left { if !j.drawn.contains(n) { d.swap(mut j, n, .Null) } }
+}
+
+/// Streams with drawing operators of their own, besides pages.
+priv fn is_content(o: Obj) -> bool {
+    if o is .Stream(s) { is_named(s.dict, "Subtype", "Form") || s.dict.get("PatternType") is .Some(v) && v is .Int(k) && k == 1 } else { false }
+}
+
+// ---- Areas -----------------------------------------------------------------------------------
+
+priv fn Doc.redact_areas(mut d: Doc, mut j: Job, page: u32, areas: [Rect]) -> u64 fails { Error } {
+    let before = d.page_text(page, mut j.cache)?.glyphs.len()
+    let left = before
+    let fill = j.fill
+    // Nothing may be left in the areas. Rounding can move a character on the edge of one into it, so
+    // what is there is looked for again.
+    for round in 0..=MAX_ROUNDS {
+        if round > 0 {
+            let t = d.page_text(page, mut j.cache)?
+            let c = Cut.new([], areas.to_vec(), false, Words { list: [], exact: false }, 0, true)
+            let clean = true
+            for i in 0..t.glyphs.len() { if c.dead(i, t.glyphs[i])? { clean = false; break } }
+            left = t.glyphs.len()
+            if clean { break }
+            if round == MAX_ROUNDS { fail .Unsafe("there is text in an area that could not be removed") }
+        }
+        d.clean(mut j, page, [], areas, false)?
+        j.fill = .None
+    }
+    j.fill = fill
+    d.drop_annotations(mut j, page, areas, true)
+    d.clean_structure(mut j)
+    d.drop_orphans(mut j)?
+    std.num.max(before, left) - left
+}
+
+/// Removes annotations that touch an area, or with `all` off only links that do.
+priv fn Doc.drop_annotations(mut d: Doc, mut j: Job, page: u32, areas: [Rect], all: bool) {
+    let list: Vec<Obj> = if as_dict(d.at(page)) is .Some(x) && d.get(x, "Annots") is .Array(xs) { xs.clone() } else { return }
+    let gone: Set<u32> = Set.new()
+    let keep: Vec<Obj> = []
+    for a in list {
+        let hit = false
+        if as_dict(d.resolve(a)) is .Some(x) && (all || is_named(x, "Subtype", "Link")) && x.get("Rect") is .Some(v) && d.read_rect(v) is .Some(r) {
+            for z in areas {
+                let w = std.num.min(r.x1, z.x1) - std.num.max(r.x0, z.x0)
+                let h = std.num.min(r.y1, z.y1) - std.num.max(r.y0, z.y0)
+                // A touch along the edge is not enough.
+                if all && w > 0.5 && h > 0.5 || w > 0.0 && h > 0.3 * (z.y1 - z.y0) { hit = true; break }
+            }
+        }
+        if !hit { keep.push(a.clone()) } else if a is .Ref { num, .. } { let _ = gone.insert(num) }
+    }
+    // The window for a comment holds nothing once the comment is gone.
+    let left: Vec<Obj> = []
+    for a in keep { if !(as_dict(d.resolve(a)) is .Some(x) && ref_of(x, "Parent") is .Some(p) && is_named(x, "Subtype", "Popup") && gone.contains(p)) { left.push(a.clone()) } }
+    if left.len() == list.len() { return }
+    if as_dict(d.at(page)) is .Some(x) {
+        let next = x.to_owned()
+        next.set("Annots", .Array(move left))
+        d.swap(mut j, page, .Dict(move next))
+    }
+    for n in gone.items_view() { d.clear_field(mut j, n) }
+    for n in gone.items_view() { d.swap(mut j, n, .Null) }
+    let form = if d.root() is .Some(r) { ref_of(r, "AcroForm") ?? 0 } else { 0 }
+    if form > 0 { d.unlist(mut j, form, ["Fields", "CO"], gone) }
+    else if as_dict(d.at(d.root_num_or_zero())) is .Some(r) && r.get("AcroForm") is .Some(f) && f is .Dict(x) {
+        let root = r.to_owned()
+        let inner = x.clone()
+        for key in ["Fields", "CO"] { if d.get(x, key) is .Array(xs) { inner.set(key, .Array(without_refs(xs, gone))) } }
+        root.set("AcroForm", .Dict(move inner))
+        d.swap(mut j, d.root_num_or_zero(), .Dict(move root))
+    }
+}
+
+priv fn Doc.root_num_or_zero(d: Doc) -> u32 { ref_of(d.trailer, "Root") ?? 0 }
+
+priv fn without_refs(xs: [Obj], gone: Set<u32>) -> Vec<Obj> {
+    let out: Vec<Obj> = []
+    for x in xs { if !(x is .Ref { num, .. } && gone.contains(num)) { out.push(x.clone()) } }
+    out
+}
+
+/// Takes references out of the lists under `keys` of object `num`.
+priv fn Doc.unlist(mut d: Doc, mut j: Job, num: u32, keys: [str], gone: Set<u32>) {
+    let x = if as_dict(d.at(num)) is .Some(v) { v.to_owned() } else { return }
+    let changed = false
+    for key in keys {
+        if d.get(x, key) is .Array(xs) {
+            let left = without_refs(xs, gone)
+            if left.len() < xs.len() { x.set(key, .Array(move left)); changed = true }
+        }
+    }
+    if changed { d.swap(mut j, num, .Dict(move x)) }
+}
+
+/// Empties the form field that a widget belongs to, since its value is what the widget shows.
+priv fn Doc.clear_field(mut d: Doc, mut j: Job, widget: u32) {
+    let at = widget
+    let gone: Set<u32> = Set.new()
+    let _ = gone.insert(widget)
+    for _ in 0..32u64 {
+        let x = if as_dict(d.at(at)) is .Some(v) { v.to_owned() } else { return }
+        if !is_named(x, "Subtype", "Widget") && !x.has("FT") && !x.has("T") && !x.has("V") { return }
+        let button = is_named(x, "FT", "Btn")
+        let had = false
+        for key in ["V", "DV", "RV", "RC"] { if x.remove(key) { had = true } }
+        let kids: Vec<Obj> = if d.get(x, "Kids") is .Array(xs) { xs.clone() } else { [] }
+        if at != widget && !kids.is_empty() { x.set("Kids", .Array(without_refs(kids, gone))) }
+        let up = ref_of(x, "Parent")
+        let named = x.has("T")
+        d.swap(mut j, at, .Dict(move x))
+        if had || named {
+            // The same value shown in other places.
+            for k in kids {
+                if k is .Ref { num, .. } && num != widget && as_dict(d.at(num)) is .Some(v) && is_named(v, "Subtype", "Widget") && !v.has("T") {
+                    let y = v.to_owned()
+                    for key in ["V", "DV", "RV", "RC"] { let _ = y.remove(key) }
+                    if button { if y.has("AS") { y.set("AS", .Name("Off")) } } else { let _ = y.remove("AP") }
+                    d.swap(mut j, num, .Dict(move y))
+                }
+            }
+        }
+        if named && had { return }
+        at = up ?? return
+    }
+}
+
+/// Texts that stand in for marked content, such as for screen readers, go when a part of it went.
+priv fn Doc.clean_structure(mut d: Doc, mut j: Job) {
+    if j.dirty.is_empty() { return }
+    let todo: Vec<u32> = []
+    for i in d.reachable() { if d.objs[i] is .Dict(x) && x.has("K") && x.has("S") && d.holds_dirty(j, x) { todo.push(d.nums[i]) } }
+    let seen: Set<u32> = Set.new()
+    while todo.try_pop() is .Some(num) {
+        if !seen.insert(num) { continue }
+        let x = if as_dict(d.at(num)) is .Some(v) { v.to_owned() } else { continue }
+        let changed = false
+        for key in ["ActualText", "Alt", "E", "T"] { if x.remove(key) { changed = true } }
+        if ref_of(x, "P") is .Some(p) { todo.push(p) }
+        if changed { d.swap(mut j, num, .Dict(move x)) }
+    }
+    j.dirty.clear()
+}
+
+priv fn Doc.holds_dirty(d: Doc, j: Job, x: Dict) -> bool {
+    // The page, which an element can take from the ones above it.
+    let page = ref_of(x, "Pg") ?? 0
+    if page == 0 {
+        let up = ref_of(x, "P") ?? 0
+        for _ in 0..32u64 {
+            let .Some(e) = as_dict(d.at(up)) else { break }
+            if ref_of(e, "Pg") is .Some(p) { page = p; break }
+            up = ref_of(e, "P") ?? break
+        }
+    }
+    match d.get(x, "K") {
+        .Array(xs) => { for k in xs { if d.kid_dirty(j, d.resolve(k), page) { return true } }; false }
+        k => d.kid_dirty(j, k, page)
+    }
+}
+
+priv fn Doc.kid_dirty(d: Doc, j: Job, k: Obj, page: u32) -> bool {
+    match k {
+        .Int(m) => j.dirty.contains((page, m))
+        .Dict(x) => {
+            let m = d.get_int(x, "MCID") ?? return false
+            j.dirty.contains((ref_of(x, "Stm") ?? ref_of(x, "Pg") ?? page, m))
+        }
+        _ => false
+    }
+}
+
+// ---- Words -----------------------------------------------------------------------------------
+
+priv fn Doc.redact_words(mut d: Doc, mut j: Job) -> u64 fails { Error } {
+    let total: u64 = 0
+    let pages = d.pages.clone()
+    let clean: Set<u32> = Set.new()
+    for i in 0..pages.len() {
+        if !clean.insert(pages[i]) { continue }
+        let (n, l) = d.clean_words(mut j, pages[i], "page ${i + 1}", true)?
+        total += n
+        for k in l.drawn.items_view() { let _ = j.drawn.insert(k) }
+    }
+    d.clean_structure(mut j)
+    d.drop_orphans(mut j)?
+    // Looks of annotations and fields, patterns, masks, and parts that no page draws.
+    for i in d.reachable() {
+        let num = d.nums[i]
+        if !is_content(d.objs[i]) || j.drawn.contains(num) || !clean.insert(num) { continue }
+        // Without resources of its own it cannot be read alone.
+        total += d.clean_words(mut j, num, "object $num", false)?.0
+    }
+    total += d.clean_objects(mut j)?
+    total += d.clean_streams(mut j)?
+    total
+}
+
+/// Takes the words out of a page or form until none can be found any more.
+priv fn Doc.clean_words(mut d: Doc, mut j: Job, num: u32, where: str, page: bool) -> (u64, Findings) fails { Error } {
+    let total: u64 = 0
+    for _ in 0..MAX_ROUNDS {
+        let l = d.look(mut j, num)?
+        if !j.trust && l.lost > 0 { fail .Unsafe("$where has text in a font that the file does not have, so it cannot be searched") }
+        if !j.trust && l.blind > 0 { fail .Unsafe("$where has text in a font without readable characters, so it cannot be searched") }
+        if l.found.count == 0 && !l.changed { return (total, move l) }
+        total += l.found.count + l.noted
+        d.clean(mut j, num, l.found.kill.clone(), l.found.areas, true)?
+        if page { d.drop_annotations(mut j, num, l.found.areas, false) }
+    }
+    fail .Unsafe("the text can still be found on $where")
+}
+
+/// Cleans every string, and drops data that only other programs understand.
+priv fn Doc.clean_objects(mut d: Doc, mut j: Job) -> u64 fails { Error } {
+    let n: u64 = 0
+    for i in d.reachable() {
+        let num = d.nums[i]
+        d.check_names(j, d.objs[i])?
+        let private = as_dict(d.objs[i]) is .Some(x) && x.has("PieceInfo")
+        if !private && !j.words.in_obj(d.objs[i]) { continue }
+        let next = j.words.scrub(d.objs[i].clone(), mut n)
+        match move next {
+            .Dict(x) => { let y = move x; let _ = y.remove("PieceInfo"); d.swap(mut j, num, .Dict(move y)) }
+            .Stream(s) => { let y = move s; let _ = y.dict.remove("PieceInfo"); d.swap(mut j, num, .Stream(move y)) }
+            o => d.swap(mut j, num, move o)
+        }
+    }
+    let t = d.trailer.clone()
+    for key in ["Root", "Info"] {
+        if t.get(key) is .Some(v) && j.words.in_obj(v) { let x = j.words.scrub(v.to_owned(), mut n); d.trailer.set(key, move x) }
+    }
+    // A property can have any name, and that is text as well.
+    if ref_of(d.trailer, "Info") is .Some(num) && as_dict(d.at(num)) is .Some(x) {
+        let y = Dict.new()
+        for e in x.items { if !j.words.in_text(text_of(unescape_name(e.key))) || is_info_key(e.key) { y.set(e.key, e.val.clone()) } }
+        if y.len() < x.len() { n += 1; d.swap(mut j, num, .Dict(move y)) }
+    }
+    n
+}
+
+priv fn is_info_key(key: str) -> bool {
+    match key { "Title" | "Author" | "Subject" | "Keywords" | "Creator" | "Producer" | "CreationDate" | "ModDate" | "Trapped" => true, _ => false }
+}
+
+/// Names that a user picked, such as the choices of a form. They tie parts of the file together, so
+/// they cannot simply change.
+priv fn Doc.check_names(d: Doc, j: Job, o: Obj) fails { Error } {
+    let .Some(x) = as_dict(o) else { return }
+    if x.has("FT") || is_named(x, "Subtype", "Widget") {
+        for key in ["V", "DV", "AS"] { if x.get(key) is .Some(v) && v is .Name(n) { d.check_name(j, n)? } }
+        if d.get_dict(x, "AP") is .Some(ap) && d.get(ap, "N") is .Dict(states) { for e in states.items { d.check_name(j, e.key)? } }
+    }
+    if is_named(x, "Type", "Catalog") && d.get_dict(x, "Dests") is .Some(all) { for e in all.items { d.check_name(j, e.key)? } }
+}
+
+priv fn Doc.check_name(d: Doc, j: Job, name: str) fails { Error } {
+    match name { "Off" | "On" | "Yes" | "No" => return, _ => {} }
+    if j.words.in_text(text_of(unescape_name(name))) { fail .Unsafe("a form choice or a link target is named \"$name\", which cannot be changed") }
+}
+
+/// Keys of streams that hold fonts, colours and other data without text of the document.
+priv const DATA_KEYS: [str; 10] = ["FontFile", "FontFile2", "FontFile3", "ToUnicode", "CIDToGIDMap", "CIDSet", "DestOutputProfile", "Encoding", "CharProcs", "UseCMap"]
+
+priv fn note_data(o: Obj, all: bool, mut out: Set<u32>) {
+    match o {
+        .Ref { num, .. } => if all { let _ = out.insert(num) }
+        .Array(xs) => {
+            let icc = xs.len() == 2 && is_name(xs[0], "ICCBased")
+            for x in xs { note_data(x, all || icc, mut out) }
+        }
+        .Dict(x) => note_keys(x, all, mut out)
+        .Stream(s) => note_keys(s.dict, false, mut out)
+        _ => {}
+    }
+}
+
+priv fn note_keys(x: Dict, all: bool, mut out: Set<u32>) {
+    for e in x.items {
+        let data = all
+        for k in DATA_KEYS { if k == e.key { data = true } }
+        note_data(e.val, data, mut out)
+    }
+}
+
+/// Checks the streams that are neither drawn nor pictures, such as XMP metadata and form data.
+priv fn Doc.clean_streams(mut d: Doc, mut j: Job) -> u64 fails { Error } {
+    let n: u64 = 0
+    let skip: Set<u32> = Set.new()
+    for i in d.reachable() { note_data(d.objs[i], false, mut skip) }
+    for p in d.pages { if as_dict(d.at(p)) is .Some(x) { for c in d.content_parts(x) { if c is .Ref { num, .. } { let _ = skip.insert(num) } } } }
+    let form = if d.root() is .Some(r) && d.get_dict(r, "AcroForm") is .Some(f) { f.to_owned() } else { Dict.new() }
+    let xfa: Set<u32> = Set.new()
+    if form.get("XFA") is .Some(v) { let refs: Vec<u32> = []; collect_refs(v, mut refs); collect_refs(d.resolve(v), mut refs); for k in refs { let _ = xfa.insert(k) } }
+    for i in d.reachable() {
+        let num = d.nums[i]
+        let .Stream(s) = d.objs[i] else { continue }
+        if skip.contains(num) || is_content(d.objs[i]) { continue }
+        let x = s.dict
+        if is_named(x, "Type", "EmbeddedFile") || x.has("FunctionType") || x.has("ShadingType") || x.has("HalftoneType") { continue }
+        if is_named(x, "Subtype", "Image") || x.has("Width") && x.has("Height") {
+            let names = d.filters(x)
+            if names.len() == 1 && names[0] == "DCTDecode" {
+                let raw = d.raw(s)
+                if jpeg_notes(raw, { t => j.words.in_text(t) }) {
+                    let y = x.clone()
+                    for key in ["Length", "Metadata"] { let _ = y.remove(key) }
+                    n += 1
+                    d.swap(mut j, num, .Stream(Stream { dict: move y, data: .Owned(jpeg_plain(raw)) }))
+                }
+            }
+            continue
+        }
+        let got = try { d.decode(s, MAX_STREAM)?.bytes } catch {
+            Error.Limit(m) => fail Error.Limit(m)
+            _ => { if j.trust { continue }; fail .Unsafe("object $num cannot be read") }
+        }
+        if !j.words.in_text(text_of(got)) { continue }
+        if is_named(x, "Type", "Metadata") || is_named(x, "Subtype", "XML") { n += 1; d.swap(mut j, num, .Null); continue }
+        if xfa.contains(num) && d.get(form, "Fields") is .Array(fs) && !fs.is_empty() {
+            // The same form is there a second time as plain fields, which were cleaned.
+            n += 1
+            d.drop_xfa(mut j)
+            return n + d.clean_streams(mut j)?
+        }
+        fail .Unsafe("object $num holds the text in a form that cannot be changed")
+    }
+    n
+}
+
+priv fn Doc.drop_xfa(mut d: Doc, mut j: Job) {
+    let root = d.root_num_or_zero()
+    let .Some(r) = as_dict(d.at(root)) else { return }
+    let f = if d.get_dict(r, "AcroForm") is .Some(x) { x.to_owned() } else { return }
+    let _ = f.remove("XFA")
+    if ref_of(r, "AcroForm") is .Some(num) { d.swap(mut j, num, .Dict(move f)); return }
+    let y = r.to_owned()
+    y.set("AcroForm", .Dict(move f))
+    d.swap(mut j, root, .Dict(move y))
+}

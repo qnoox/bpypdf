@@ -33,6 +33,7 @@ def folder(tmp_path, monkeypatch):
     w = PdfWriter(clone_from=pages(line("Hello")))
     w.add_js("app.alert(1)")
     w.write("upload.pdf")
+    Path("letter.pdf").write_bytes(pages(line("Dear Ada Lovelace,") + line("Regards", y=600)))
     Path("cover.pdf").write_bytes(pages(line("Cover")))
     Path("stamp.pdf").write_bytes(pages(line("DRAFT")))
     Path("form.pdf").write_bytes(form())
@@ -40,8 +41,8 @@ def folder(tmp_path, monkeypatch):
 
 
 def test_the_examples_were_found():
-    assert len(PYTHON) == 7
-    assert len(SHELL) == 10
+    assert len(PYTHON) == 8
+    assert len(SHELL) == 11
 
 
 @pytest.mark.parametrize("code", PYTHON)
@@ -55,6 +56,8 @@ def test_python(folder, code, capsys):
     elif "clean.pdf" in code:
         assert "high javascript app.alert(1)" in shown
         assert PdfReader("clean.pdf").audit() == []
+    elif "redacted.pdf" in code:
+        assert PdfReader("redacted.pdf").pages[0].extract_text() == "Regards"
     elif "book.pdf" in code:
         text = PdfReader("book.pdf").extract_text()
         assert len(text) == 4
@@ -81,6 +84,7 @@ def test_shell(folder):
         out[args[0]] = done.stdout
     assert "Annual report" in out["text"]
     assert "revenue" in out["search"]
+    assert "Ada" not in PdfReader("redacted.pdf").pages[0].extract_text()
     assert len(PdfReader("book.pdf").pages) == 4
     assert len(list(Path("parts").iterdir())) == 2
     assert not PdfReader("open.pdf").is_encrypted

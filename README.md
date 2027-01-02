@@ -104,6 +104,23 @@ writer.write("clean.pdf")
 Ordinary web links stay, and links such as `javascript:`, `file:` or `\\server\share` go. `sanitize(links=True, metadata=True)` takes out
 web links and metadata too.
 
+### Redact
+
+```python
+from bpypdf import PdfWriter
+
+writer = PdfWriter(clone_from="letter.pdf")
+writer.redact("Ada Lovelace")  # everywhere in the file
+writer.pages[0].redact([(72, 700, 200, 715)])  # an area of a page
+writer.write("redacted.pdf")
+```
+
+The characters are taken out of the file, not just covered. The words also go from annotations, form fields, bookmarks, metadata and the
+pixels of a scan under them. After that, bpypdf searches the whole document again. If it cannot be sure, because of an attachment or text it
+cannot read, it raises `RedactionError` and changes nothing.
+
+Pictures are not read, so a word that is only in a photo stays. So does a word that runs over a page break. The box shows how wide the word was.
+
 ### Merge, split, stamp
 
 ```python
@@ -170,6 +187,7 @@ bpypdf encrypt report.pdf -o locked.pdf --user-password secret
 bpypdf decrypt locked.pdf -o open.pdf --password secret
 bpypdf sanitize upload.pdf -o clean.pdf
 bpypdf audit clean.pdf
+bpypdf redact letter.pdf "Ada Lovelace" -o redacted.pdf
 bpypdf images report.pdf -o pictures
 ```
 
@@ -209,17 +227,16 @@ Opening is not faster for every file. bpypdf reads all objects at once, where py
 | Outlines, page labels, destinations, attachments, annotations | ✓ | ✓ |
 | Fill in and flatten forms | ✓ | ✓ |
 | Raw objects, such as `page["/Resources"]["/Font"]` | ✓ | ✓ |
+| Visitor functions, parsed XMP, replacing images | ✓ | ✓ |
 | Word positions and search | | ✓ |
 | `audit()` and `sanitize()` | | ✓ |
+| Redaction of words and areas | | ✓ |
 | Text of all pages in parallel | | ✓ |
 | Images without Pillow | | ✓ |
 | Command line tool | | ✓ |
 | AES without another package | | ✓ |
-| Visitor functions in `extract_text()` | ✓ | |
 | Incremental writing (`incremental=True`) | ✓ | |
-| Parsed XMP (`xmp_metadata`), article threads, XFA | ✓ | |
 | Decoding JBIG2 images | ✓ | |
-| Replacing images | ✓ | |
 | Runs wherever Python runs | ✓ | |
 
 **What behaves differently**
@@ -258,7 +275,7 @@ What this does not give you:
 - Attachment names come from the PDF as they are. Do not use them as paths.
 - The AES, RC4, MD5 and SHA-2 code passes published test vectors, but nobody has audited it. AES uses lookup tables, so it is not
   constant-time: do not use it where others can measure your timing.
-- `remove_text()` and `remove_images()` work on whole pages. There is no redaction of a single area yet.
+- Redaction finds text. Look at the result yourself before you send it, above all when the file has photos or scans.
 
 Found a hole? Please report it [in private](https://github.com/qnoox/bpypdf/blob/main/SECURITY.md).
 

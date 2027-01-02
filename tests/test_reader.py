@@ -8,7 +8,7 @@ import pytest
 
 import bpypdf
 from bpypdf import PdfReader, PdfWriter, errors
-from samples import line, obj, pages, pdf
+from samples import FONT, line, obj, pages, pdf
 
 
 @pytest.mark.parametrize("kind", ["bytes", "bytearray", "memoryview", "path", "str", "stream"])
@@ -141,6 +141,17 @@ def test_incremental_update_wins(three):
     r = PdfReader(three + new + more, strict=True)
     assert r.pages[0].extract_text() == "Changed"
     assert r.pages[1].extract_text() == "Second page"
+
+
+@pytest.mark.parametrize("tree", ["/Pages 2 0 R", "/Pages 99 0 R", "/Pages 65535 0 R", ""])
+def test_saving_repairs_a_missing_page_tree(tree):
+    """The catalog points to a page tree that the file does not have, so its pages are found one by one."""
+    page = "<</Type/Page/MediaBox[0 0 99 99]/Contents 4 0 R/Resources<</Font<</F1 5 0 R>>>>>>"
+    data = pdf({1: f"<</Type/Catalog{tree}>>", 3: page, 4: obj(line("Found", 9, 9).encode()), 5: FONT})
+    for compact in (True, False):
+        out = PdfWriter(clone_from=data).to_bytes(compact=compact)
+        r = PdfReader(out, strict=True)
+        assert [p.extract_text() for p in r.pages] == ["Found"] and not r.warnings
 
 
 def test_page_tree_with_levels_and_overrides():

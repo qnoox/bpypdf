@@ -1,0 +1,660 @@
+/// Blacking out parts of a JPEG without decoding the rest of it to pixels.
+///
+/// The image is read down to its frequency coefficients. Only the blocks under an area change; all
+/// others are written back with the values they had, so nothing outside loses quality.
+namespace bpypdf
+
+/// Coefficients held for one image: 128 million, or about 85 megapixels in colour.
+priv const MAX_COEFS: u64 = 134_217_728
+
+priv const ZIGZAG: [u8; 64] = [
+    0, 1, 8, 16, 9, 2, 3, 10, 17, 24, 32, 25, 18, 11, 4, 5, 12, 19, 26, 33, 40, 48, 41, 34, 27, 20, 13, 6, 7, 14, 21, 28,
+    35, 42, 49, 56, 57, 50, 43, 36, 29, 22, 15, 23, 30, 37, 44, 51, 58, 59, 52, 45, 38, 31, 39, 46, 53, 60, 61, 54, 47, 55, 62, 63,
+]
+
+// The example Huffman tables of the JPEG standard (K.3 to K.6). They have a code for every value a
+// baseline image can hold, which the tables of the original may not.
+priv const DC_BITS: [u8; 16] = [0, 1, 5, 1, 1, 1, 1, 1, 1, 0, 0, 0, 0, 0, 0, 0]
+priv const DC_VALS: [u8; 12] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]
+priv const AC_BITS: [u8; 16] = [0, 2, 1, 3, 3, 2, 4, 3, 5, 5, 4, 4, 0, 0, 1, 0x7d]
+priv const AC_VALS: [u8; 162] = [
+    0x01, 0x02, 0x03, 0x00, 0x04, 0x11, 0x05, 0x12, 0x21, 0x31, 0x41, 0x06, 0x13, 0x51, 0x61, 0x07, 0x22, 0x71, 0x14, 0x32, 0x81, 0x91, 0xa1, 0x08,
+    0x23, 0x42, 0xb1, 0xc1, 0x15, 0x52, 0xd1, 0xf0, 0x24, 0x33, 0x62, 0x72, 0x82, 0x09, 0x0a, 0x16, 0x17, 0x18, 0x19, 0x1a, 0x25, 0x26, 0x27, 0x28,
+    0x29, 0x2a, 0x34, 0x35, 0x36, 0x37, 0x38, 0x39, 0x3a, 0x43, 0x44, 0x45, 0x46, 0x47, 0x48, 0x49, 0x4a, 0x53, 0x54, 0x55, 0x56, 0x57, 0x58, 0x59,
+    0x5a, 0x63, 0x64, 0x65, 0x66, 0x67, 0x68, 0x69, 0x6a, 0x73, 0x74, 0x75, 0x76, 0x77, 0x78, 0x79, 0x7a, 0x83, 0x84, 0x85, 0x86, 0x87, 0x88, 0x89,
+    0x8a, 0x92, 0x93, 0x94, 0x95, 0x96, 0x97, 0x98, 0x99, 0x9a, 0xa2, 0xa3, 0xa4, 0xa5, 0xa6, 0xa7, 0xa8, 0xa9, 0xaa, 0xb2, 0xb3, 0xb4, 0xb5, 0xb6,
+    0xb7, 0xb8, 0xb9, 0xba, 0xc2, 0xc3, 0xc4, 0xc5, 0xc6, 0xc7, 0xc8, 0xc9, 0xca, 0xd2, 0xd3, 0xd4, 0xd5, 0xd6, 0xd7, 0xd8, 0xd9, 0xda, 0xe1, 0xe2,
+    0xe3, 0xe4, 0xe5, 0xe6, 0xe7, 0xe8, 0xe9, 0xea, 0xf1, 0xf2, 0xf3, 0xf4, 0xf5, 0xf6, 0xf7, 0xf8, 0xf9, 0xfa,
+]
+
+/// Values for the next 16 bits: code length in the high byte, symbol in the low one; zero is no code.
+priv struct Huff { look: Vec<u16> }
+
+priv fn Huff.read(bits: [u8], vals: [u8]) -> Huff {
+    let look: Vec<u16> = Vec.filled(65536, 0)
+    let code: u64 = 0
+    let k: u64 = 0
+    for len in 1..17u64 {
+        for _ in 0..bits[len - 1].to_u64() {
+            if k >= vals.len() { break }
+            let from = code << (16 - len)
+            let to = (code + 1) << (16 - len)
+            if to > 65536 { return Huff { look } }
+            let v = (len << 8).to_u16() | vals[k].to_u16()
+            for i in from..to { look[i] = v }
+            code += 1
+            k += 1
+        }
+        code = code << 1
+    }
+    Huff { look }
+}
+
+priv struct Part8 {
+    id: u8, h: u64, v: u64, tq: u64
+    /// Blocks in the image, and stored with the padding of whole units.
+    wide: u64, high: u64, across: u64, down: u64
+    /// Coefficients in zigzag order, 64 for each block.
+    coefs: Vec<i16>
+    /// The quantization table at the time of its first scan.
+    quant: Option<Vec<u16>>
+    dc: u64, ac: u64
+    pred: i32
+}
+
+priv struct Jpeg {
+    w: u64, h: u64
+    hmax: u64, vmax: u64
+    progressive: bool
+    parts: Vec<Part8>
+    quants: Vec<Option<Vec<u16>>>
+    dcs: Vec<Option<Huff>>
+    acs: Vec<Option<Huff>>
+    restart: u64
+    /// Colour transform from the Adobe marker.
+    adobe: Option<u8>
+    /// Marker segments to keep: JFIF, colour profile, Adobe.
+    keep: Vec<u8>
+}
+
+priv struct Bits { at: u64, hold: u64, have: u64, run: u64 }
+
+priv fn broken<T>() -> T fails { Error } { fail .Malformed("the JPEG image is damaged") }
+
+priv fn Bits.fill(mut b: Bits, src: [u8]) {
+    while b.have <= 48 {
+        let v: u64 = 0
+        // At a marker the data ends, and zeros follow.
+        if b.at < src.len() {
+            let x = src[b.at]
+            if x != 0xff { v = x.to_u64(); b.at += 1 }
+            else if b.at + 1 < src.len() && src[b.at + 1] == 0 { v = 0xff; b.at += 2 }
+        }
+        b.hold = b.hold << 8 | v
+        b.have += 8
+    }
+}
+
+@inline
+priv fn Bits.take(mut b: Bits, src: [u8], n: u64) -> i32 {
+    if n == 0 { return 0 }
+    if b.have < n { b.fill(src) }
+    b.have -= n
+    (b.hold >> b.have & ((1 << n) - 1)).to_i32()
+}
+
+@inline
+priv fn Bits.symbol(mut b: Bits, src: [u8], h: Huff) -> u64 fails { Error } {
+    if b.have < 16 { b.fill(src) }
+    let v = h.look[b.hold >> (b.have - 16) & 0xffff].to_u64()
+    if v == 0 { return broken()? }
+    b.have -= v >> 8
+    v & 0xff
+}
+
+/// A signed value of `n` bits the way JPEG stores it.
+@inline
+priv fn Bits.signed(mut b: Bits, src: [u8], n: u64) -> i32 {
+    if n == 0 { return 0 }
+    let v = b.take(src, n)
+    let full = 1i32 << n.to_i32()
+    if v < full / 2 { v - full + 1 } else { v }
+}
+
+/// `v` moved up by `low` bits, as far as it fits.
+@inline
+priv fn lift(v: i32, low: u64) -> i16 {
+    std.num.clamp(std.num.clamp(v, -32768, 32767) << low.to_i32(), -32768, 32767).to_i16()
+}
+
+/// Skips to after the next restart marker.
+priv fn Bits.sync(mut b: Bits, src: [u8]) {
+    b.hold = 0
+    b.have = 0
+    b.run = 0
+    while b.at + 1 < src.len() {
+        if src[b.at] == 0xff && src[b.at + 1] >= 0xd0 && src[b.at + 1] <= 0xd7 { b.at += 2; return }
+        if src[b.at] == 0xff && src[b.at + 1] != 0 && src[b.at + 1] != 0xff { return }
+        b.at += 1
+    }
+}
+
+priv fn be16(b: [u8], i: u64) -> u64 { if i + 1 < b.len() { b[i].to_u64() << 8 | b[i + 1].to_u64() } else { 0 } }
+
+/// Reads all coefficients. Fails on what it cannot write back exactly.
+priv fn read_jpeg(src: [u8]) -> Jpeg fails { Error } {
+    let j = Jpeg {
+        w: 0, h: 0, hmax: 1, vmax: 1, progressive: false, parts: [], quants: [.None, .None, .None, .None], dcs: [.None, .None, .None, .None],
+        acs: [.None, .None, .None, .None], restart: 0, adobe: .None, keep: [],
+    }
+    let p: u64 = 0
+    while p + 1 < src.len() && !(src[p] == 0xff && src[p + 1] == 0xd8) { p += 1 }
+    p += 2
+    let scans: u64 = 0
+    while p + 3 < src.len() {
+        if src[p] != 0xff { p += 1; continue }
+        let m = src[p + 1]
+        if m == 0xff || m == 0 || m >= 0xd0 && m <= 0xd8 { p += if m == 0xff { 1 } else { 2 }; continue }
+        if m == 0xd9 { break }
+        let size = be16(src, p + 2)
+        if size < 2 || p + 2 + size > src.len() { broken<()>()? }
+        let s = src[(p + 4)..(p + 2 + size)]
+        let whole = src[p..(p + 2 + size)]
+        p += 2 + size
+        match m {
+            0xdb => j.read_quant(s)?
+            0xc4 => j.read_huffman(s)?
+            0xc0 | 0xc1 | 0xc2 => j.read_frame(s, m == 0xc2)?
+            0xc3 | 0xc5 | 0xc6 | 0xc7 | 0xc9 | 0xca | 0xcb | 0xcd | 0xce | 0xcf => fail .Unsupported("this kind of JPEG")
+            0xdd => j.restart = be16(s, 0)
+            0xe0 | 0xe2 => j.keep.push_bytes(whole)
+            0xee => {
+                if s.len() >= 12 && std.bytes.eq(s[..5], b"Adobe") { j.adobe = .Some(s[11]); j.keep.push_bytes(whole) }
+            }
+            0xda => {
+                scans += 1
+                if scans > 1000 { fail .Limit("the JPEG image has too many scans") }
+                p = j.read_scan(src, p, s)?
+            }
+            _ => {}
+        }
+    }
+    if scans == 0 { broken<()>()? }
+    j
+}
+
+priv fn Jpeg.read_quant(mut j: Jpeg, s: [u8]) fails { Error } {
+    let i: u64 = 0
+    while i < s.len() {
+        let long = s[i] >> 4 != 0
+        let id = (s[i] & 15).to_u64()
+        let need: u64 = if long { 128 } else { 64 }
+        if id > 3 || i + 1 + need > s.len() { broken<()>()? }
+        let t: Vec<u16> = []
+        for k in 0..64u64 { t.push(if long { be16(s, i + 1 + k * 2).to_u16() } else { s[i + 1 + k].to_u16() }) }
+        for v in t { if v == 0 { broken<()>()? } }
+        j.quants[id] = .Some(move t)
+        i += 1 + need
+    }
+}
+
+priv fn Jpeg.read_huffman(mut j: Jpeg, s: [u8]) fails { Error } {
+    let i: u64 = 0
+    while i + 17 <= s.len() {
+        let id = (s[i] & 15).to_u64()
+        let n: u64 = 0
+        for k in 1..17u64 { n += s[i + k].to_u64() }
+        if id > 3 || s[i] >> 4 > 1 || n > 256 || i + 17 + n > s.len() { broken<()>()? }
+        let h = Huff.read(s[(i + 1)..(i + 17)], s[(i + 17)..(i + 17 + n)])
+        if s[i] >> 4 == 0 { j.dcs[id] = .Some(move h) } else { j.acs[id] = .Some(move h) }
+        i += 17 + n
+    }
+}
+
+priv fn up(a: u64, b: u64) -> u64 { (a + b - 1) / b }
+
+priv fn Jpeg.read_frame(mut j: Jpeg, s: [u8], progressive: bool) fails { Error } {
+    if s.len() < 6 || !j.parts.is_empty() { broken<()>()? }
+    if s[0] != 8 { fail .Unsupported("a JPEG with more than 8 bits") }
+    j.progressive = progressive
+    j.h = be16(s, 1)
+    j.w = be16(s, 3)
+    let n = s[5].to_u64()
+    if j.w == 0 || j.h == 0 || n == 0 || n > 4 || s.len() < 6 + n * 3 { broken<()>()? }
+    for i in 0..n {
+        let h = (s[7 + i * 3] >> 4).to_u64()
+        let v = (s[7 + i * 3] & 15).to_u64()
+        if h == 0 || h > 4 || v == 0 || v > 4 || s[8 + i * 3] > 3 { broken<()>()? }
+        j.hmax = std.num.max(j.hmax, h)
+        j.vmax = std.num.max(j.vmax, v)
+    }
+    let total: u64 = 0
+    for i in 0..n {
+        let h = (s[7 + i * 3] >> 4).to_u64()
+        let v = (s[7 + i * 3] & 15).to_u64()
+        let across = up(j.w, 8 * j.hmax) * h
+        let down = up(j.h, 8 * j.vmax) * v
+        total += across * down * 64
+        if total > MAX_COEFS { fail .Limit("the JPEG image is larger than the limit") }
+        j.parts.push(Part8 {
+            id: s[6 + i * 3], h, v, tq: s[8 + i * 3].to_u64(), wide: up(up(j.w * h, j.hmax), 8), high: up(up(j.h * v, j.vmax), 8), across, down,
+            coefs: Vec.filled(across * down * 64, 0), quant: .None, dc: 0, ac: 0, pred: 0,
+        })
+    }
+}
+
+/// How a scan reads each block.
+@derive(Copy)
+priv struct Scan { from: u64, to: u64, high: u64, low: u64, progressive: bool }
+
+priv fn Jpeg.read_scan(mut j: Jpeg, src: [u8], at: u64, s: [u8]) -> u64 fails { Error } {
+    if s.is_empty() { broken<()>()? }
+    let n = s[0].to_u64()
+    if n == 0 || n > 4 || s.len() < 4 + n * 2 { broken<()>()? }
+    let list: Vec<u64> = []
+    for i in 0..n {
+        let hit = false
+        for k in 0..j.parts.len() {
+            if j.parts[k].id == s[1 + i * 2] && !list.contains(k) {
+                list.push(k)
+                j.parts[k].dc = (s[2 + i * 2] >> 4).to_u64() & 3
+                j.parts[k].ac = (s[2 + i * 2] & 3).to_u64()
+                if j.parts[k].quant.is_none() { j.parts[k].quant = j.quants[j.parts[k].tq].clone() }
+                hit = true
+                break
+            }
+        }
+        if !hit { broken<()>()? }
+    }
+    let o = Scan {
+        from: s[1 + n * 2].to_u64(), to: s[2 + n * 2].to_u64(), high: (s[3 + n * 2] >> 4).to_u64(), low: (s[3 + n * 2] & 15).to_u64(),
+        progressive: j.progressive,
+    }
+    if !o.progressive { o.from = 0; o.to = 63; o.high = 0; o.low = 0 }
+    if o.to > 63 || o.from > o.to || o.low > 13 || o.from > 0 && n > 1 { broken<()>()? }
+    let b = Bits { at, hold: 0, have: 0, run: 0 }
+    let dcs = std.mem.replace(mut j.dcs, [])
+    let acs = std.mem.replace(mut j.acs, [])
+    let empty = Huff { look: Vec.filled(65536, 0) }
+    for k in list { j.parts[k].pred = 0 }
+    // One component alone goes block by block; several go in units of their sampling.
+    let solo = list.len() == 1
+    let units = if solo { j.parts[list[0]].wide * j.parts[list[0]].high } else { up(j.w, 8 * j.hmax) * up(j.h, 8 * j.vmax) }
+    let row = if solo { j.parts[list[0]].wide } else { up(j.w, 8 * j.hmax) }
+    for u in 0..units {
+        if j.restart > 0 && u > 0 && u % j.restart == 0 {
+            b.sync(src)
+            for k in list { j.parts[k].pred = 0 }
+        }
+        for k in list {
+            let dc = if dcs[j.parts[k].dc] is .Some(h) { h } else { empty }
+            let ac = if acs[j.parts[k].ac] is .Some(h) { h } else { empty }
+            if solo {
+                j.parts[k].read_block(mut b, src, dc, ac, o, (u / row) * j.parts[k].across + u % row)?
+                continue
+            }
+            for y in 0..j.parts[k].v {
+                for x in 0..j.parts[k].h {
+                    j.parts[k].read_block(mut b, src, dc, ac, o, ((u / row) * j.parts[k].v + y) * j.parts[k].across + (u % row) * j.parts[k].h + x)?
+                }
+            }
+        }
+    }
+    j.dcs = move dcs
+    j.acs = move acs
+    b.at
+}
+
+priv fn Part8.read_block(mut c: Part8, mut b: Bits, src: [u8], dc: Huff, ac: Huff, o: Scan, block: u64) fails { Error } {
+    let at = block * 64
+    let k = o.from
+    if k == 0 {
+        if o.high == 0 {
+            let n = b.symbol(src, dc)?
+            if n > 15 { broken<()>()? }
+            let more = b.signed(src, n)
+            c.pred = c.pred.wrapping_add(more)
+            c.coefs[at] = lift(c.pred, o.low)
+        } else if b.take(src, 1) != 0 {
+            c.coefs[at] = c.coefs[at] | lift(1, o.low)
+        }
+        if o.to == 0 { return }
+        k = 1
+    }
+    if o.high > 0 { c.refine(mut b, src, ac, o, at, k)?; return }
+    if b.run > 0 { b.run -= 1; return }
+    while k <= o.to {
+        let rs = b.symbol(src, ac)?
+        let r = rs >> 4
+        let n = rs & 15
+        if n == 0 {
+            if r == 15 { k += 16; continue }
+            if o.progressive && r > 0 { b.run = (1 << r) - 1 + b.take(src, r).to_u64() }
+            break
+        }
+        k += r
+        if k > 63 { broken<()>()? }
+        c.coefs[at + k] = lift(b.signed(src, n), o.low)
+        k += 1
+    }
+}
+
+/// One more bit for coefficients that earlier scans gave in part.
+priv fn Part8.refine(mut c: Part8, mut b: Bits, src: [u8], ac: Huff, o: Scan, at: u64, start: u64) fails { Error } {
+    let bit = lift(1, o.low)
+    let k = start
+    if b.run == 0 {
+        while k <= o.to {
+            let rs = b.symbol(src, ac)?
+            let r = rs >> 4
+            let value: i16 = 0
+            if (rs & 15) != 0 { value = if b.take(src, 1) != 0 { bit } else { 0 - bit } }
+            else if r < 15 { b.run = (1 << r) + b.take(src, r).to_u64(); break }
+            // Passes `r` coefficients that are still zero, and refines the others on the way.
+            while k <= o.to {
+                let v = c.coefs[at + k]
+                if v != 0 { c.coefs[at + k] = nudge(v, bit, b.take(src, 1)) }
+                else {
+                    if r == 0 { if value != 0 { c.coefs[at + k] = value }; k += 1; break }
+                    r -= 1
+                }
+                k += 1
+            }
+        }
+    }
+    if b.run > 0 {
+        while k <= o.to {
+            let v = c.coefs[at + k]
+            if v != 0 { c.coefs[at + k] = nudge(v, bit, b.take(src, 1)) }
+            k += 1
+        }
+        b.run -= 1
+    }
+}
+
+@inline
+priv fn nudge(v: i16, bit: i16, more: i32) -> i16 {
+    if more == 0 || (v & bit) != 0 && v > 0 || v < 0 && (v.wrapping_neg() & bit) != 0 { v } else if v > 0 { v.wrapping_add(bit) } else { v.wrapping_sub(bit) }
+}
+
+// ---- Painting --------------------------------------------------------------------------------
+
+/// Sets the pixels `x0..x1`, `y0..y1` of a component to `level`, from -128 to 127.
+priv fn Part8.paint(mut c: Part8, x0: u64, y0: u64, x1: u64, y1: u64, level: f64, cos: [f64]) {
+    let quant = if c.quant is .Some(q) { q.clone() } else { return }
+    for by in (y0 / 8)..std.num.min(up(y1, 8), c.down) {
+        for bx in (x0 / 8)..std.num.min(up(x1, 8), c.across) {
+            let at = (by * c.across + bx) * 64
+            let inside = x0 <= bx * 8 && x1 >= bx * 8 + 8 && y0 <= by * 8 && y1 >= by * 8 + 8
+            let px: [f64; 64] = [level; 64]
+            if !inside {
+                let raw: [f64; 64] = [0.0; 64]
+                for k in 0..64u64 { raw[ZIGZAG[k].to_u64()] = (c.coefs[at + k].to_i32() * quant[k].to_i32()).to_f64() }
+                transform(mut raw, cos, true)
+                for y in 0..8u64 {
+                    for x in 0..8u64 {
+                        let covered = bx * 8 + x >= x0 && bx * 8 + x < x1 && by * 8 + y >= y0 && by * 8 + y < y1
+                        if !covered { px[y * 8 + x] = std.num.clamp(raw[y * 8 + x], -128.0, 127.0) }
+                    }
+                }
+            }
+            transform(mut px, cos, false)
+            for k in 0..64u64 {
+                let v = px[ZIGZAG[k].to_u64()] / quant[k].to_f64()
+                c.coefs[at + k] = std.num.clamp(if v < 0.0 { v - 0.5 } else { v + 0.5 }, -2047.0, 2047.0).to_i16()
+            }
+        }
+    }
+}
+
+/// The 8 by 8 cosine transform, or its inverse. `cos[u * 8 + x]` holds the scaled cosines.
+priv fn transform(mut v: [f64; 64], cos: [f64], back: bool) {
+    for turn in 0..2u64 {
+        let out: [f64; 64] = [0.0; 64]
+        for i in 0..8u64 {
+            for a in 0..8u64 {
+                let sum = 0.0
+                for b in 0..8u64 {
+                    let w = if back { cos[b * 8 + a] } else { cos[a * 8 + b] }
+                    sum += w * (if turn == 0 { v[i * 8 + b] } else { v[b * 8 + i] })
+                }
+                if turn == 0 { out[i * 8 + a] = sum } else { out[a * 8 + i] = sum }
+            }
+        }
+        v = out
+    }
+}
+
+priv fn cosines() -> Vec<f64> {
+    // cos(k * pi / 16) for k from 0 to 8; the others follow by symmetry.
+    let c: [f64; 9] = [
+        1.0, 0.980785280403230449, 0.923879532511286756, 0.831469612302545237, 0.707106781186547524, 0.555570233019602225, 0.382683432365089772,
+        0.195090322016128268, 0.0,
+    ]
+    let out: Vec<f64> = []
+    for u in 0..8u64 {
+        for x in 0..8u64 {
+            let k = (2 * x + 1) * u % 32
+            if k > 16 { k = 32 - k }
+            let v = if k > 8 { 0.0 - c[16 - k] } else { c[k] }
+            out.push(v * (if u == 0 { 0.353553390593273762 } else { 0.5 }))
+        }
+    }
+    out
+}
+
+/// The image with `areas` in black. They are in parts of the width and height, from the top left.
+/// `inverted` is for images whose samples are turned around by `/Decode`, and `transform` the
+/// `/ColorTransform` of the filter.
+pub fn blacken_jpeg(src: [u8], areas: [Rect], inverted: bool, transform: Option<i64>) -> Vec<u8> fails { Error } {
+    let j = read_jpeg(src)?
+    let n = j.parts.len()
+    let mixed = if j.adobe is .Some(a) { a != 0 }
+        else if transform is .Some(t) && n != 3 { t != 0 }
+        else if transform is .Some(t) { t != 0 && !(j.parts[0].id == 'R' && j.parts[1].id == 'G') }
+        else { n == 3 && !(j.parts[0].id == 'R' && j.parts[1].id == 'G' && j.parts[2].id == 'B') }
+    let cos = cosines()
+    for a in areas {
+        let (x0, x1) = span_of(a.x0, a.x1, j.w)
+        let (y0, y1) = span_of(a.y0, a.y1, j.h)
+        if x0 >= x1 || y0 >= y1 { continue }
+        for i in 0..n {
+            // Black is no light, or in four colours no ink but full black.
+            let high = if n == 4 && (i == 3 || mixed) { !inverted } else { inverted }
+            let level = if mixed && (i == 1 || i == 2) { 0.0 } else if high { 127.0 } else { -128.0 }
+            let h = j.parts[i].h
+            let v = j.parts[i].v
+            // At the edge of the image, the padding that repeats its last pixels goes too.
+            let right = if x1 == j.w { j.parts[i].across * 8 } else { up(x1 * h, j.hmax) }
+            let low = if y1 == j.h { j.parts[i].down * 8 } else { up(y1 * v, j.vmax) }
+            j.parts[i].paint(x0 * h / j.hmax, y0 * v / j.vmax, right, low, level, cos)
+        }
+    }
+    j.write()?
+}
+
+/// The pixels that the stretch from `a` to `b`, in parts of the whole, touches.
+pub fn span_of(a: f64, b: f64, size: u64) -> (u64, u64) {
+    let n = size.to_f64()
+    let lo = std.num.clamp(a * n + 0.01, 0.0, n).to_u64()
+    let hi = std.num.clamp(b * n - 0.01, 0.0, n)
+    let end = hi.to_u64()
+    (lo, if end.to_f64() < hi { end + 1 } else { end })
+}
+
+// ---- Writing ---------------------------------------------------------------------------------
+
+/// Codes by symbol: the bits, and how many in the high half.
+priv fn codes(bits: [u8], vals: [u8]) -> Vec<u32> {
+    let out: Vec<u32> = Vec.filled(256, 0)
+    let code: u32 = 0
+    let k: u64 = 0
+    for len in 1..17u32 {
+        for _ in 0..bits[(len - 1).to_u64()].to_u64() {
+            out[vals[k].to_u64()] = len << 16 | code
+            code += 1
+            k += 1
+        }
+        code = code << 1
+    }
+    out
+}
+
+priv struct BitOut { out: Vec<u8>, hold: u64, have: u32 }
+
+@inline
+priv fn BitOut.put(mut b: BitOut, v: u32, n: u32) {
+    b.hold = b.hold << n | v.to_u64()
+    b.have += n
+    while b.have >= 8 {
+        b.have -= 8
+        let x = (b.hold >> b.have & 0xff).to_u8()
+        b.out.push(x)
+        if x == 0xff { b.out.push(0) }
+    }
+    b.hold = b.hold & 0xff
+}
+
+@inline
+priv fn size_of_value(v: i32) -> u32 {
+    let a = if v < 0 { 0 - v } else { v }
+    let n: u32 = 0
+    while a > 0 { n += 1; a = a >> 1 }
+    n
+}
+
+priv fn BitOut.value(mut b: BitOut, v: i32, n: u32) {
+    if n == 0 { return }
+    b.put((if v < 0 { v + (1i32 << n.to_i32()) - 1 } else { v }).to_u32(), n)
+}
+
+priv fn BitOut.block(mut b: BitOut, q: [i16], mut pred: i32, dc: [u32], ac: [u32]) {
+    let first = std.num.clamp(q[0].to_i32(), -1024, 1023)
+    let diff = first - pred
+    pred = first
+    let n = size_of_value(diff)
+    b.put(dc[n.to_u64()] & 0xffff, dc[n.to_u64()] >> 16)
+    b.value(diff, n)
+    let run: u32 = 0
+    for k in 1..64u64 {
+        let v = std.num.clamp(q[k].to_i32(), -1023, 1023)
+        if v == 0 { run += 1; continue }
+        while run > 15 { b.put(ac[0xf0] & 0xffff, ac[0xf0] >> 16); run -= 16 }
+        let m = size_of_value(v)
+        let c = ac[(run << 4 | m).to_u64()]
+        b.put(c & 0xffff, c >> 16)
+        b.value(v, m)
+        run = 0
+    }
+    if run > 0 { b.put(ac[0] & 0xffff, ac[0] >> 16) }
+}
+
+priv fn push_segment(mut out: Vec<u8>, kind: u8, data: [u8]) {
+    out.push(0xff)
+    out.push(kind)
+    let n = data.len() + 2
+    out.push((n >> 8).to_u8())
+    out.push((n & 0xff).to_u8())
+    out.push_bytes(data)
+}
+
+/// A baseline JPEG with the coefficients as they are now.
+priv fn Jpeg.write(j: Jpeg) -> Vec<u8> fails { Error } {
+    let out: Vec<u8> = [0xff, 0xd8]
+    out.push_bytes(j.keep)
+    // Each component brings its own table, since the file may have changed them between scans.
+    let wide = false
+    for i in 0..j.parts.len() {
+        let .Some(q) = j.parts[i].quant else { return broken()? }
+        let long = false
+        for v in q { if v > 255 { long = true } }
+        if long { wide = true }
+        let s: Vec<u8> = [i.to_u8() | (if long { 16 } else { 0 })]
+        for v in q { if long { s.push((v >> 8).to_u8()) }; s.push((v & 0xff).to_u8()) }
+        push_segment(mut out, 0xdb, s)
+    }
+    let s: Vec<u8> = [8, (j.h >> 8).to_u8(), (j.h & 0xff).to_u8(), (j.w >> 8).to_u8(), (j.w & 0xff).to_u8(), j.parts.len().to_u8()]
+    for i in 0..j.parts.len() { s.push(j.parts[i].id); s.push((j.parts[i].h << 4 | j.parts[i].v).to_u8()); s.push(i.to_u8()) }
+    push_segment(mut out, if wide { 0xc1 } else { 0xc0 }, s)
+    let t: Vec<u8> = [0]
+    t.push_bytes(DC_BITS)
+    t.push_bytes(DC_VALS)
+    push_segment(mut out, 0xc4, t)
+    t = [16]
+    t.push_bytes(AC_BITS)
+    t.push_bytes(AC_VALS)
+    push_segment(mut out, 0xc4, t)
+    let dc = codes(DC_BITS, DC_VALS)
+    let ac = codes(AC_BITS, AC_VALS)
+    let load: u64 = 0
+    for c in j.parts { load += c.h * c.v }
+    let b = BitOut { out: move out, hold: 0, have: 0 }
+    if j.parts.len() > 1 && load <= 10 { j.write_scan(mut b, [i for i in 0..j.parts.len()], dc, ac) }
+    else { for i in 0..j.parts.len() { j.write_scan(mut b, [i], dc, ac) } }
+    b.out.push(0xff)
+    b.out.push(0xd9)
+    let BitOut { out: done, .. } = move b
+    done
+}
+
+priv fn Jpeg.write_scan(j: Jpeg, mut b: BitOut, list: [u64], dc: [u32], ac: [u32]) {
+    let s: Vec<u8> = [list.len().to_u8()]
+    for i in list { s.push(j.parts[i].id); s.push(0) }
+    s.push(0)
+    s.push(63)
+    s.push(0)
+    push_segment(mut b.out, 0xda, s)
+    let pred: [i32; 4] = [0; 4]
+    if list.len() == 1 {
+        let c = j.parts[list[0]]
+        for y in 0..c.high {
+            for x in 0..c.wide { let at = (y * c.across + x) * 64; b.block(c.coefs[at..(at + 64)], mut pred[0], dc, ac) }
+        }
+    } else {
+        for my in 0..up(j.h, 8 * j.vmax) {
+            for mx in 0..up(j.w, 8 * j.hmax) {
+                for i in list {
+                    let c = j.parts[i]
+                    for y in 0..c.v {
+                        for x in 0..c.h {
+                            let at = ((my * c.v + y) * c.across + mx * c.h + x) * 64
+                            b.block(c.coefs[at..(at + 64)], mut pred[i], dc, ac)
+                        }
+                    }
+                }
+            }
+        }
+    }
+    // Fill the last byte with ones.
+    if b.have > 0 { let n = 8 - b.have; b.put((1 << n) - 1, n) }
+    b.hold = 0
+}
+
+/// Whether text in the image's own metadata, such as a comment or a caption, answers to `hit`.
+pub fn jpeg_notes(src: [u8], hit: (str) -> bool) -> bool {
+    let p: u64 = 2
+    while p + 3 < src.len() && src[p] == 0xff && src[p + 1] != 0xda {
+        let size = be16(src, p + 2)
+        let end = std.num.min(p + 2 + size, src.len())
+        let m = src[p + 1]
+        if (m == 0xfe || m >= 0xe1 && m <= 0xef) && p + 4 < end && hit(std.text.from_utf8_lossy(src[(p + 4)..end])) { return true }
+        if size < 2 { return false }
+        p = end
+    }
+    false
+}
+
+/// The same image without its comments and metadata.
+pub fn jpeg_plain(src: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(src.len())
+    let p: u64 = std.num.min(2, src.len())
+    out.push_bytes(src[..p])
+    while p + 3 < src.len() && src[p] == 0xff && src[p + 1] != 0xda {
+        let end = std.num.min(p + 2 + std.num.max(be16(src, p + 2), 2), src.len())
+        let m = src[p + 1]
+        if !(m == 0xfe || m >= 0xe1 && m <= 0xef && m != 0xe2 && m != 0xee) { out.push_bytes(src[p..end]) }
+        p = end
+    }
+    out.push_bytes(src[p..])
+    out
+}
