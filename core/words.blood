@@ -61,7 +61,7 @@ priv fn Words.fold_text(w: Words, s: [u32]) -> (Vec<u32>, Vec<u64>) {
     (out, from)
 }
 
-priv fn letters_of(s: str) -> Vec<u32> { let out: Vec<u32> = []; for c in s.chars() { let v: u32 = c; out.push(v) }; out }
+pub fn letters_of(s: str) -> Vec<u32> { let out: Vec<u32> = []; for c in s.chars() { let v: u32 = c; out.push(v) }; out }
 
 priv fn Words.in_scalars(w: Words, s: [u32]) -> bool { let (t, _) = w.fold_text(s); !w.places(t).is_empty() }
 

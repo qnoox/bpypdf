@@ -6,7 +6,7 @@ import io
 import math
 import re
 from collections.abc import Iterable, Iterator, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Literal, overload
 
 from . import errors
@@ -78,6 +78,34 @@ class Transformation:
 
     def __repr__(self) -> str:
         return f"Transformation(ctm={self.ctm})"
+
+
+@dataclass(frozen=True)
+class TableCell:
+    """A cell of a table. One that covers several rows or columns is there once."""
+
+    text: str
+    #: Its first row and column, from zero, and how many of each it covers.
+    row: int
+    column: int
+    rows: int
+    columns: int
+    bbox: tuple[float, float, float, float]
+
+
+@dataclass(frozen=True)
+class Table:
+    """A table on a page, with its box in points."""
+
+    bbox: tuple[float, float, float, float]
+    #: The text of every row. Where a cell covers more than one place, the others are empty.
+    rows: list[list[str]]
+    cells: list[TableCell]
+    _markdown: str = field(repr=False, compare=False)
+
+    def to_markdown(self) -> str:
+        """The table in Markdown, with its first row as the header."""
+        return self._markdown
 
 
 @dataclass(frozen=True)
@@ -323,6 +351,29 @@ class PageObject(DictionaryObject):
         got = self._document.json("words", self._num)
         names = got["fonts"]
         return [Word(w["text"], w["x0"], w["y0"], w["x1"], w["y1"], w["size"], names[w["font"]], w["line"]) for w in got["words"]]
+
+    def to_markdown(self) -> str:
+        """The page as Markdown: headings, paragraphs, lists, tables, code, bold, italic and links.
+
+        Headings come from the bookmarks, or from the size of the type compared with the rest of the
+        page. `PdfReader.to_markdown` does the whole document, where there is more to compare with.
+        """
+        return self._document.call("page_markdown", self._num).decode()
+
+    def find_tables(self, *, lines: bool = True) -> list[Table]:
+        """The tables on the page, from top to bottom.
+
+        Tables are found by the lines and boxes that are drawn. With `lines=False` they are guessed
+        from how the words line up, for tables without lines.
+        """
+        out = []
+        for t in self._document.json("tables", self._num, int(lines)):
+            rows = [[""] * t["cols"] for _ in range(t["rows"])]
+            cells = [TableCell(c["text"], c["row"], c["col"], c["rows"], c["cols"], tuple(c["bbox"])) for c in t["cells"]]
+            for c in cells:
+                rows[c.row][c.column] = c.text
+            out.append(Table(tuple(t["bbox"]), rows, cells, t["markdown"]))
+        return out
 
     def search(self, query: str, *, case_sensitive: bool = False, limit: int = 1000) -> list[SearchResult]:
         """Finds text on this page. Line breaks and spaces match each other."""

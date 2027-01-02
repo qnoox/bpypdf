@@ -275,6 +275,12 @@ pub fn c_visit(h: u64, num: u32, flags: u32, sizes: [f64]) -> i64 {
     with(h) { mut s => try { s.doc.need_open()?; s.doc.visit(num, mut s.fonts, options(flags, sizes)?, (flags & 8) != 0)? } }
 }
 
+/// The tables on a page as JSON. Bit 0 of `flags` goes by drawn lines, otherwise by how words line up.
+@export("bpdf_tables")
+pub fn c_tables(h: u64, num: u32, flags: u32) -> i64 {
+    with(h) { mut s => try { s.doc.need_open()?; bytes_of(std.json.encode(s.doc.tables(num, mut s.fonts, (flags & 1) != 0)?)) } }
+}
+
 /// The operators in `data`, a content stream, as JSON.
 @export("bpdf_operations")
 pub fn c_operations(h: u64, data: [u8]) -> i64 { with(h) { mut s => try { bpypdf.operations_json(data)? } } }
@@ -285,6 +291,20 @@ pub fn c_texts(h: u64, list: [u32], mode: u32) -> i64 {
     // Not through `with`: a thread pool cannot be set up inside a closure.
     let .Some(s) = std.hot.try_box_take<Session>(h) else { return BAD_HANDLE }
     let r = provide { std.tasks.PoolTasks } { try { bytes_of(std.json.encode(s.doc.texts(list, bpypdf.TextOptions.new(mode == 1))?)) } }
+    finish(h, move s, move r)
+}
+
+/// A page as Markdown.
+@export("bpdf_page_markdown")
+pub fn c_page_markdown(h: u64, num: u32) -> i64 {
+    with(h) { mut s => try { s.doc.need_open()?; bytes_of(s.doc.page_markdown(num, mut s.fonts)?) } }
+}
+
+/// Many pages as one Markdown text, read in parallel. Flag bit 0 leaves out headers and footers.
+@export("bpdf_markdown")
+pub fn c_markdown(h: u64, list: [u32], flags: u32) -> i64 {
+    let .Some(s) = std.hot.try_box_take<Session>(h) else { return BAD_HANDLE }
+    let r = provide { std.tasks.PoolTasks } { try { bytes_of(s.doc.markdown(list, (flags & 1) == 0)?) } }
     finish(h, move s, move r)
 }
 

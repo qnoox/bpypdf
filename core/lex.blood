@@ -16,7 +16,7 @@ priv const CLASS: [u8; 256] = [
     0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
 ]
 
-priv const HEX_UP: [u8; 16] = b"0123456789ABCDEF"
+pub const HEX_UP: [u8; 16] = b"0123456789ABCDEF"
 
 @inline
 pub fn is_space(b: u8) -> bool { CLASS[b.to_u64()] == 1 }

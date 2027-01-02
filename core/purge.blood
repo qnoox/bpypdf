@@ -105,7 +105,7 @@ priv struct Findings { found: Found, noted: u64, changed: bool, blind: u64, lost
 
 priv fn Doc.look(d: Doc, mut j: Job, num: u32) -> Findings fails { Error } {
     let w = Words { list: j.words.list.clone(), exact: j.words.exact }
-    let t = d.read_scope(num, mut j.cache, ALL_SIDES, Log.new(false, false), Cut.new([], [], true, move w, 0, true))?
+    let t = d.read_scope(num, mut j.cache, ALL_SIDES, Log.new(false, false), Cut.new([], [], true, move w, 0, true), false)?
     while !t.cut.sheet.marks.is_empty() { t.cut.close_mark() }
     let Reader { out, cut, .. } = move t
     Findings { found: out.find(j.words), noted: cut.noted, changed: cut.sheet.changed, blind: cut.blind, lost: cut.lost, drawn: move cut.drawn }
@@ -115,7 +115,7 @@ priv fn Doc.look(d: Doc, mut j: Job, num: u32) -> Findings fails { Error } {
 /// over the areas.
 priv fn Doc.clean(mut d: Doc, mut j: Job, num: u32, move kill: Vec<bool>, areas: [Rect], tight: bool) fails { Error } {
     let w = Words { list: j.words.list.clone(), exact: j.words.exact }
-    let t = d.read_scope(num, mut j.cache, ALL_SIDES, Log.new(false, false), Cut.new(move kill, areas.to_vec(), tight, move w, d.index.len().to_u32(), true))?
+    let t = d.read_scope(num, mut j.cache, ALL_SIDES, Log.new(false, false), Cut.new(move kill, areas.to_vec(), tight, move w, d.index.len().to_u32(), true), false)?
     while !t.cut.sheet.marks.is_empty() { t.cut.close_mark() }
     let Reader { cut, .. } = move t
     if cut.lost > 0 && !j.trust { fail .Unsafe("there is text in a font that the file does not have") }

@@ -188,6 +188,20 @@ class PdfDocument:
             raise ValueError("extraction_mode is 'plain' or 'layout'")
         return self._doc.json("texts", numbers(self._page_numbers()), int(extraction_mode == "layout"))  # type: ignore[no-any-return]
 
+    def to_markdown(self, *, headers: bool = True) -> str:
+        """The whole document as Markdown: headings, paragraphs, lists, tables, code, bold, italic and links.
+
+        Headings come from the bookmarks, or from the size of the type compared with the rest of the
+        text. Columns are read one after the other. `headers=False` leaves out headers, footers and
+        page numbers that repeat. Pictures are not included; `PageObject.images` has them.
+        """
+        return self._markdown(range(len(self._page_numbers())), headers)
+
+    def _markdown(self, pages: Iterable[int], headers: bool) -> str:
+        """The pages with these indices as one Markdown text."""
+        every = self._page_numbers()
+        return self._doc.call("markdown", numbers([every[i] for i in pages]), int(not headers)).decode()
+
     def search(self, query: str, *, case_sensitive: bool = False, limit: int = 1000) -> list[SearchResult]:
         """Finds text in the whole document, with its position on the page."""
         return _search(self._doc, query, 0, len(self._page_numbers()), limit, case_sensitive)

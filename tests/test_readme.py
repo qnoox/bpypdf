@@ -22,11 +22,20 @@ PYTHON = [pytest.param(code, id=title) for title, body in EXAMPLES for code in r
 SHELL = [c for title, body in EXAMPLES if title == "In the shell" for c in re.findall(r"^bpypdf .+$", body, re.M)]
 
 
+TABLE = (
+    "72 500 200 40 re 72 520 m 272 520 l 172 500 m 172 540 l S "
+    + line("Year", 76, 526)
+    + line("Sum", 176, 526)
+    + line("2026", 76, 506)
+    + line("17", 176, 506)
+)
+
+
 @pytest.fixture
 def folder(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
     Image.new("RGB", (8, 8), "red").save("red.pdf")
-    w = PdfWriter(clone_from=pages(line("Annual report"), line("The total") + line("revenue grew", y=685), line("End")))
+    w = PdfWriter(clone_from=pages(line("Annual report"), line("The total") + line("revenue grew", y=685), line("End") + TABLE))
     w.append("red.pdf")
     w.add_metadata({"/Title": "Report"})
     w.write("report.pdf")
@@ -41,8 +50,8 @@ def folder(tmp_path, monkeypatch):
 
 
 def test_the_examples_were_found():
-    assert len(PYTHON) == 8
-    assert len(SHELL) == 11
+    assert len(PYTHON) == 9
+    assert len(SHELL) == 12
 
 
 @pytest.mark.parametrize("code", PYTHON)
@@ -53,6 +62,9 @@ def test_python(folder, code, capsys):
         assert "Annual (72.0, " in shown
         found = [a["/Subtype"] for p in PdfReader("highlighted.pdf").pages for a in p.annotations or []]
         assert found == ["/Highlight"] * 2
+    elif "report.md" in code:
+        assert Path("report.md").read_text().startswith("Annual report\n\nThe total  \nrevenue grew\n\nEnd\n\n| Year | Sum |\n")
+        assert Path("table.csv").read_text().split() == ["Year,Sum", "2026,17"]
     elif "clean.pdf" in code:
         assert "high javascript app.alert(1)" in shown
         assert PdfReader("clean.pdf").audit() == []
@@ -83,6 +95,7 @@ def test_shell(folder):
         assert done.returncode == 0, f"{command}\n{done.stderr}"
         out[args[0]] = done.stdout
     assert "Annual report" in out["text"]
+    assert "| 2026 | 17 |" in out["markdown"]
     assert "revenue" in out["search"]
     assert "Ada" not in PdfReader("redacted.pdf").pages[0].extract_text()
     assert len(PdfReader("book.pdf").pages) == 4

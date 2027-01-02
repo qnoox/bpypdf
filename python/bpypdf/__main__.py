@@ -122,6 +122,11 @@ def text(args: argparse.Namespace) -> None:
     print("\f".join(_show(pages[i], lines=True) for i in _pages(r, args.pages)))
 
 
+def markdown(args: argparse.Namespace) -> None:
+    r = _open(args.file, args)
+    print(_show(r._markdown(_pages(r, args.pages), not args.no_headers), lines=True))
+
+
 def search(args: argparse.Namespace) -> int:
     hits = _open(args.file, args).search(args.query, case_sensitive=args.case_sensitive)
     if args.json:
@@ -235,6 +240,9 @@ def _parser() -> argparse.ArgumentParser:
 
     command(info, "Show what a PDF is.").add_argument("--json", action="store_true")
     command(text, "Print the text.", pages=True).add_argument("--layout", action="store_true", help="keep columns in place")
+    command(markdown, "Print the text as Markdown.", pages=True).add_argument(
+        "--no-headers", action="store_true", help="leave out headers, footers and page numbers that repeat"
+    )
     c = command(search, "Find text and where it is.")
     c.add_argument("query")
     c.add_argument("--case-sensitive", action="store_true")

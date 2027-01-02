@@ -1,7 +1,7 @@
 """Read, change and write PDF files. The API follows pypdf; the engine is written in Blood."""
 
 from ._common import DocumentInformation, EmbeddedFile, Field, Finding
-from ._page import ImageFile, PageObject, SearchResult, Transformation, Word
+from ._page import ImageFile, PageObject, SearchResult, Table, TableCell, Transformation, Word
 from ._reader import PdfReader
 from ._version import __version__
 from ._writer import PdfWriter
@@ -22,6 +22,8 @@ __all__ = [
     "PdfReader",
     "PdfWriter",
     "SearchResult",
+    "Table",
+    "TableCell",
     "Transformation",
     "UserAccessPermissions",
     "Word",

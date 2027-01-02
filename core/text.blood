@@ -26,12 +26,16 @@ pub struct Glyph {
 pub struct PageText { pub glyphs: Vec<Glyph>, pub pool: Vec<str> }
 
 /// Fonts already read. It belongs to one document and forgets everything once that changes.
-pub struct FontCache { priv edits: u64, priv map: Map<u32, u32>, pub fonts: Vec<Font> }
+pub struct FontCache {
+    priv edits: u64, priv map: Map<u32, u32>, pub fonts: Vec<Font>
+    /// Bookmarks by page, for headings; see `Doc.titles`.
+    pub titles: Option<Vec<Title>>
+}
 
 /// The document changed, but none of its fonts did.
 pub fn FontCache.keep(mut c: FontCache, d: Doc) { c.edits = d.edits }
 
-pub fn FontCache.new() -> FontCache { FontCache { edits: 0, map: Map.new(), fonts: [] } }
+pub fn FontCache.new() -> FontCache { FontCache { edits: 0, map: Map.new(), fonts: [], titles: .None } }
 
 @derive(Copy)
 priv struct State {
@@ -183,6 +187,8 @@ pub struct Reader {
     marks: Vec<(u64, Option<str>)>
     /// What to leave out while the content is written anew. Off for reading.
     pub cut: Cut
+    /// Straight lines that are drawn. Off for reading text alone.
+    pub ink: Ink
 }
 
 /// A stretch of string bytes in a `TJ` array and the shift after it.
@@ -199,22 +205,23 @@ pub const ALL_SIDES: u32 = 15
 
 /// The same for the directions in `sides`, keeping a log. `num` may also be a form XObject.
 pub fn Doc.read_page(d: Doc, num: u32, mut cache: FontCache, sides: u32, mut log: Log) -> PageText fails { Error } {
-    let t = d.read_scope(num, mut cache, sides, std.mem.replace(mut log, Log.new(false, false)), Cut.off())?
+    let t = d.read_scope(num, mut cache, sides, std.mem.replace(mut log, Log.new(false, false)), Cut.off(), false)?
     let Reader { out, log: done, .. } = move t
     log = move done
     out
 }
 
 /// Runs the content of a page or form.
-pub fn Doc.read_scope(d: Doc, num: u32, mut cache: FontCache, sides: u32, move log: Log, move cut: Cut) -> Reader fails { Error } {
+pub fn Doc.read_scope(d: Doc, num: u32, mut cache: FontCache, sides: u32, move log: Log, move cut: Cut, ink: bool) -> Reader fails { Error } {
     if cache.edits != d.edits {
         cache.map.clear()
         cache.fonts.clear()
+        cache.titles = .None
         cache.edits = d.edits
     }
     let gs = State { ctm: Mat.id(), size: 0.0, spacing: 0.0, word: 0.0, stretch: 1.0, leading: 0.0, rise: 0.0, font: 0 }
     let t = Reader {
-        out: PageText { glyphs: [], pool: [] }, log: move log, cut: move cut, sides, gs, stack: [], tm: Mat.id(), line: Mat.id(), ops: 0, bytes: 0, active: [], marks: [],
+        out: PageText { glyphs: [], pool: [] }, log: move log, cut: move cut, ink: Ink.new(ink), sides, gs, stack: [], tm: Mat.id(), line: Mat.id(), ops: 0, bytes: 0, active: [], marks: [],
     }
     if d.at(num) is .Stream(s) {
         t.active.push(num)
@@ -231,7 +238,7 @@ pub fn Doc.read_scope(d: Doc, num: u32, mut cache: FontCache, sides: u32, move l
 }
 
 @inline
-priv fn arg(nums: [f64], count: u64, back: u64) -> f64 { if back > count { 0.0 } else { nums[(count - back) & 7] } }
+pub fn arg(nums: [f64], count: u64, back: u64) -> f64 { if back > count { 0.0 } else { nums[(count - back) & 7] } }
 
 priv fn Doc.run(d: Doc, mut t: Reader, mut cache: FontCache, src: [u8], res: Dict, depth: u64) fails { Error } {
     let n = src.len()
@@ -389,6 +396,7 @@ priv fn Doc.run(d: Doc, mut t: Reader, mut cache: FontCache, src: [u8], res: Dic
             0x4249 => p = skip_inline_image(src, p)
             _ => {}
         }
+        if t.ink.on { t.ink.step(op, t.gs.ctm, nums, count) }
         if t.cut.on { d.cut_step(mut t, cache, res, src, back, from, p, op, text, parts, first, nums, count)? }
         if t.log.on {
             if op == 0x446f { t.log.cut() }

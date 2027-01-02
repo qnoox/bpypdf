@@ -44,7 +44,10 @@ bpypdf markdown report.pdf
 - **Paragraphs** are joined over line breaks, and a word split by a hyphen at the end of a line is put together again.
 - **Lists, bold, italic and links** are kept. Characters that mean something in Markdown are escaped.
 - **Columns** are read one after the other.
-- **Tables** become Markdown tables once N12 is done. Until then they are plain lines.
+- **Short lines** that are meant to be short, as in an address, keep their line breaks.
+- **Code:** whole lines in a fixed-width font become a code block with their indentation.
+- **Tables** with drawn lines become Markdown tables. Lines within a cell are joined with a space. Other tables are plain lines.
+- **Page ends** leave no mark. A sentence that runs over one is joined when nothing stands in between.
 - **Images** are left out. `page.images` gives them.
 
 **Tests.** PDFs made in the test from known text, compared exactly. The sample files: every word of `extract_text()` is in the
@@ -108,3 +111,7 @@ for table in page.find_tables():
 | D6 | Tables: what does a cell without text give? | An empty string |
 | D7 | Options of `extract_text()` that are not supported? | Support them |
 | D8 | Spaces and line breaks that differ from pypdf (#8)? | Change them only where pypdf is closer to what the page shows |
+| D9 | Markdown: what shows where a page ends? | Nothing |
+| D10 | Markdown: lines that are short on purpose? | Keep the line breaks |
+| D11 | Markdown: a table cell with several lines? | Join them with a space |
+| D12 | Markdown: text in a fixed-width font? | Whole lines become a code block |

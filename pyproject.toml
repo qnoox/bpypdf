@@ -21,7 +21,7 @@ dynamic = ["version"]
 
 [project.optional-dependencies]
 image = ["pillow"]
-dev = ["pytest>=8", "pytest-xdist", "pypdf==7.4.2", "cryptography", "pillow", "pypdfium2", "ruff", "mypy"]
+dev = ["pytest>=8", "pytest-xdist", "pypdf==7.4.2", "cryptography", "pillow", "pypdfium2", "markdown-it-py", "pdfplumber", "ruff", "mypy"]
 
 [project.scripts]
 bpypdf = "bpypdf.__main__:main"

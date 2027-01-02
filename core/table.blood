@@ -1,0 +1,597 @@
+/// Tables: the lines drawn on a page, the grid they form, and the text in its cells.
+///
+/// Everything happens as if the page's text were upright: a page whose text runs upwards is turned
+/// first, so rows are rows whichever way the page is stored.
+namespace bpypdf
+
+/// Straight lines kept for one page. Maps and drawings have far more, and no tables.
+priv const MAX_INK: u64 = 60_000
+/// How far apart two lines can be and still count as one.
+priv const SNAP: f64 = 3.0
+/// Lines shorter than this, after joining, are no borders.
+priv const SHORTEST: f64 = 5.0
+/// Squares of the finest grid that the lines of a page may form.
+priv const MAX_UNITS: u64 = 400_000
+
+// ---- Lines on the page -----------------------------------------------------------------------
+
+/// A straight line on the page.
+@derive(Copy)
+pub struct Seg { pub x0: f64, pub y0: f64, pub x1: f64, pub y1: f64 }
+
+/// A part of a path that was not painted yet.
+@derive(Copy)
+priv struct Sub { from: u64, bent: bool }
+
+/// Collects lines while content runs: strokes, and the edges of filled boxes.
+pub struct Ink {
+    pub on: bool
+    pub lines: Vec<Seg>
+    priv path: Vec<Seg>
+    priv subs: Vec<Sub>
+    priv at: (f64, f64)
+    priv start: (f64, f64)
+}
+
+pub fn Ink.new(on: bool) -> Ink { Ink { on, lines: [], path: [], subs: [], at: (0.0, 0.0), start: (0.0, 0.0) } }
+
+priv fn Ink.to(mut k: Ink, p: (f64, f64)) {
+    k.path.push(Seg { x0: k.at.0, y0: k.at.1, x1: p.0, y1: p.1 })
+    k.at = p
+}
+
+priv fn Ink.begin(mut k: Ink, p: (f64, f64)) {
+    k.subs.push(Sub { from: k.path.len(), bent: false })
+    k.at = p
+    k.start = p
+}
+
+/// Takes in one operator and its numbers.
+pub fn Ink.step(mut k: Ink, op: u32, m: Mat, nums: [f64], count: u64) {
+    match op {
+        // m, l
+        0x6d => k.begin(m.at(arg(nums, count, 2), arg(nums, count, 1)))
+        0x6c => if !k.subs.is_empty() { k.to(m.at(arg(nums, count, 2), arg(nums, count, 1))) }
+        // c, v, y
+        0x63 | 0x76 | 0x79 => if k.subs.len() > 0 {
+            let i = k.subs.len() - 1
+            k.subs[i].bent = true
+            k.at = m.at(arg(nums, count, 2), arg(nums, count, 1))
+        }
+        // h
+        0x68 => if !k.subs.is_empty() { k.close() }
+        // re
+        0x7265 => {
+            let x = arg(nums, count, 4)
+            let y = arg(nums, count, 3)
+            let w = arg(nums, count, 2)
+            let h = arg(nums, count, 1)
+            k.begin(m.at(x, y))
+            k.to(m.at(x + w, y))
+            k.to(m.at(x + w, y + h))
+            k.to(m.at(x, y + h))
+            k.close()
+        }
+        // S, s, f, F, f*, B, B*, b, b*, n
+        0x53 => k.paint(true, false, false)
+        0x73 => k.paint(true, false, true)
+        0x66 | 0x46 | 0x662a => k.paint(false, true, false)
+        0x42 | 0x422a => k.paint(true, true, false)
+        0x62 | 0x622a => k.paint(true, true, true)
+        0x6e => k.drop_path()
+        _ => {}
+    }
+    if k.lines.len() + k.path.len() > MAX_INK { k.on = false; k.lines.clear(); k.drop_path() }
+}
+
+priv fn Ink.close(mut k: Ink) { let p = k.start; if k.at.0 != p.0 || k.at.1 != p.1 { k.to(p) } }
+
+priv fn Ink.drop_path(mut k: Ink) { k.path.clear(); k.subs.clear() }
+
+priv fn Ink.paint(mut k: Ink, stroke: bool, fill: bool, close: bool) {
+    if close && !k.subs.is_empty() { k.close() }
+    for i in 0..k.subs.len() {
+        let to = if i + 1 < k.subs.len() { k.subs[i + 1].from } else { k.path.len() }
+        let from = k.subs[i].from
+        if stroke { for j in from..to { if !k.path[j].is_slanted() { k.lines.push(k.path[j]) } } }
+        // A filled shape counts when it is a box. A thin one is a line.
+        if fill && !k.subs[i].bent && to - from >= 3 {
+            let straight = true
+            let b = Rect.new(k.path[from].x0, k.path[from].y0, k.path[from].x1, k.path[from].y1)
+            for j in from..to {
+                let s = k.path[j]
+                if s.is_slanted() { straight = false; break }
+                b = b.union(Rect.new(s.x0, s.y0, s.x1, s.y1))
+            }
+            if !straight { continue }
+            let thin = b.y1 - b.y0 <= SNAP
+            let slim = b.x1 - b.x0 <= SNAP
+            let x = (b.x0 + b.x1) / 2.0
+            let y = (b.y0 + b.y1) / 2.0
+            if thin { k.lines.push(Seg { x0: b.x0, y0: y, x1: b.x1, y1: y }) }
+            if slim { k.lines.push(Seg { x0: x, y0: b.y0, x1: x, y1: b.y1 }) }
+            if !thin && !slim {
+                k.lines.push(Seg { x0: b.x0, y0: b.y0, x1: b.x1, y1: b.y0 })
+                k.lines.push(Seg { x0: b.x0, y0: b.y1, x1: b.x1, y1: b.y1 })
+                k.lines.push(Seg { x0: b.x0, y0: b.y0, x1: b.x0, y1: b.y1 })
+                k.lines.push(Seg { x0: b.x1, y0: b.y0, x1: b.x1, y1: b.y1 })
+            }
+        }
+    }
+    k.drop_path()
+}
+
+/// Neither level nor upright. One far outside of any page counts as slanted, and so does a number
+/// that is not one.
+priv fn Seg.is_slanted(s: Seg) -> bool {
+    let w = if s.x1 > s.x0 { s.x1 - s.x0 } else { s.x0 - s.x1 }
+    let h = if s.y1 > s.y0 { s.y1 - s.y0 } else { s.y0 - s.y1 }
+    !(w < 1.0e7 && h < 1.0e7 && s.x0 > -1.0e7 && s.x0 < 1.0e7 && s.y0 > -1.0e7 && s.y0 < 1.0e7 && (w <= 1.0 || h <= 1.0))
+}
+
+// ---- Turning ---------------------------------------------------------------------------------
+
+/// The direction most characters run in, in quarter turns against the clock.
+pub fn PageText.turn(t: PageText) -> u32 {
+    let n: [u64; 4] = [0; 4]
+    for g in t.glyphs {
+        if g.ch == 0 || is_blank(g.ch) { continue }
+        if g.ux > 0.7 { n[0] += 1 } else if g.uy > 0.7 { n[1] += 1 } else if g.ux < -0.7 { n[2] += 1 } else if g.uy < -0.7 { n[3] += 1 }
+    }
+    let best: u64 = 0
+    for i in 1..4u64 { if n[i] > n[best] { best = i } }
+    best.to_u32()
+}
+
+/// Turns a point clockwise by `turn` quarters.
+priv fn turned(x: f64, y: f64, turn: u32) -> (f64, f64) {
+    match turn & 3 { 1 => (y, 0.0 - x), 2 => (0.0 - x, 0.0 - y), 3 => (0.0 - y, x), _ => (x, y) }
+}
+
+pub fn Rect.turned(r: Rect, turn: u32) -> Rect {
+    let a = turned(r.x0, r.y0, turn)
+    let b = turned(r.x1, r.y1, turn)
+    Rect.new(a.0, a.1, b.0, b.1)
+}
+
+pub fn PageText.rotate(mut t: PageText, turn: u32) {
+    if turn == 0 { return }
+    for g in mut t.glyphs {
+        let a = turned(g.x, g.y, turn)
+        let b = turned(g.ex, g.ey, turn)
+        let u = turned(g.ux.to_f64(), g.uy.to_f64(), turn)
+        g.x = a.0
+        g.y = a.1
+        g.ex = b.0
+        g.ey = b.1
+        g.ux = u.0.to_f32()
+        g.uy = u.1.to_f32()
+    }
+}
+
+// ---- The grid --------------------------------------------------------------------------------
+
+/// One cell of a table: where it begins, how many rows and columns it covers, and its text.
+@derive(std.Json)
+pub struct Cell { pub row: u64, pub col: u64, pub rows: u64, pub cols: u64, pub bbox: Vec<f64>, pub text: str }
+
+@derive(std.Json)
+pub struct Table { pub bbox: Vec<f64>, pub rows: u64, pub cols: u64, pub cells: Vec<Cell>, pub markdown: str }
+
+/// Lines in one direction, grouped by position: each position with the stretches it is drawn on.
+priv struct Rulers { at: Vec<f64>, runs: Vec<Vec<(f64, f64)>> }
+
+/// `(position, from, to)` of each line into rulers. Lines close to each other become one.
+priv fn rulers(move list: Vec<(f64, f64, f64)>) -> Rulers {
+    list.sort_by_key { s => (s.0 * 1000.0).to_i64() }
+    let out = Rulers { at: [], runs: [] }
+    let i: u64 = 0
+    while i < list.len() {
+        let end = i
+        let sum = 0.0
+        let weight = 0.0
+        while end < list.len() && list[end].0 - list[i].0 <= SNAP {
+            let w = list[end].2 - list[end].1 + 0.01
+            sum += list[end].0 * w
+            weight += w
+            end += 1
+        }
+        let runs: Vec<(f64, f64)> = [(s.1, s.2) for s in list[i..end]]
+        runs.sort_by_key { s => (s.0 * 1000.0).to_i64() }
+        let joined: Vec<(f64, f64)> = []
+        for s in runs {
+            let n = joined.len()
+            if n > 0 && s.0 <= joined[n - 1].1 + SNAP { if s.1 > joined[n - 1].1 { joined[n - 1].1 = s.1 } } else { joined.push(s) }
+        }
+        joined = [s for s in joined if s.1 - s.0 >= SHORTEST]
+        if !joined.is_empty() { out.at.push(sum / weight); out.runs.push(move joined) }
+        i = end
+    }
+    out
+}
+
+/// The squares between the rulers, with the walls that are drawn and the cell each belongs to.
+priv struct Grid {
+    xs: Vec<f64>, ys: Vec<f64>
+    nx: u64, ny: u64
+    /// Whether there is a wall on the left of square `(i, j)`, for `i` up to `nx`.
+    left: Vec<bool>
+    /// Whether there is a wall below square `(i, j)`, for `j` up to `ny`.
+    below: Vec<bool>
+    /// The cell of each square plus one, or zero.
+    owner: Vec<u32>
+    /// Cells as `(i0, j0, i1, j1)`, the last square included. Emptied cells have `i1 < i0`.
+    cells: Vec<(u64, u64, u64, u64)>
+}
+
+priv fn Grid.new(lines: [Seg]) -> Option<Grid> {
+    let level: Vec<(f64, f64, f64)> = []
+    let plumb: Vec<(f64, f64, f64)> = []
+    for s in lines {
+        let w = if s.x1 > s.x0 { s.x1 - s.x0 } else { s.x0 - s.x1 }
+        let h = if s.y1 > s.y0 { s.y1 - s.y0 } else { s.y0 - s.y1 }
+        if h <= 1.0 && w > 0.0 { level.push(((s.y0 + s.y1) / 2.0, std.num.min(s.x0, s.x1), std.num.max(s.x0, s.x1))) }
+        if w <= 1.0 && h > 0.0 { plumb.push(((s.x0 + s.x1) / 2.0, std.num.min(s.y0, s.y1), std.num.max(s.y0, s.y1))) }
+    }
+    let Rulers { at: ys, runs: across } = rulers(move level)
+    let Rulers { at: xs, runs: down } = rulers(move plumb)
+    if xs.len() < 2 || ys.len() < 2 { return .None }
+    let nx = xs.len() - 1
+    let ny = ys.len() - 1
+    if nx * ny > MAX_UNITS { return .None }
+    let left: Vec<bool> = Vec.filled((nx + 1) * ny, false)
+    let below: Vec<bool> = Vec.filled(nx * (ny + 1), false)
+    for i in 0..=nx {
+        for s in down[i] { for j in 0..ny { if s.0 <= ys[j] + SNAP && s.1 >= ys[j + 1] - SNAP { left[i * ny + j] = true } } }
+    }
+    for j in 0..=ny {
+        for s in across[j] { for i in 0..nx { if s.0 <= xs[i] + SNAP && s.1 >= xs[i + 1] - SNAP { below[j * nx + i] = true } } }
+    }
+    .Some(Grid { xs, ys, nx, ny, left, below, owner: Vec.filled(nx * ny, 0u32), cells: [] })
+}
+
+/// Whether walls are drawn all around the squares from `(i0, j0)` to `(i1, j1)`.
+priv fn Grid.is_closed(g: Grid, c: (u64, u64, u64, u64)) -> bool {
+    for j in c.1..=c.3 { if !g.left[c.0 * g.ny + j] || !g.left[(c.2 + 1) * g.ny + j] { return false } }
+    for i in c.0..=c.2 { if !g.below[c.1 * g.nx + i] || !g.below[(c.3 + 1) * g.nx + i] { return false } }
+    true
+}
+
+/// Joins squares without a wall between them, and keeps what is closed on all sides as cells.
+priv fn Grid.find_cells(mut g: Grid) {
+    let seen: Vec<bool> = Vec.filled(g.nx * g.ny, false)
+    let rings: Vec<u64> = []
+    for s in 0..(g.nx * g.ny) {
+        if seen[s] { continue }
+        seen[s] = true
+        let area: Vec<u64> = [s]
+        let box: (u64, u64, u64, u64) = (s / g.ny, s % g.ny, s / g.ny, s % g.ny)
+        let k: u64 = 0
+        while k < area.len() {
+            let i = area[k] / g.ny
+            let j = area[k] % g.ny
+            k += 1
+            box = (std.num.min(box.0, i), std.num.min(box.1, j), std.num.max(box.2, i), std.num.max(box.3, j))
+            if i > 0 && !g.left[i * g.ny + j] && !seen[(i - 1) * g.ny + j] { seen[(i - 1) * g.ny + j] = true; area.push((i - 1) * g.ny + j) }
+            if i + 1 < g.nx && !g.left[(i + 1) * g.ny + j] && !seen[(i + 1) * g.ny + j] { seen[(i + 1) * g.ny + j] = true; area.push((i + 1) * g.ny + j) }
+            if j > 0 && !g.below[j * g.nx + i] && !seen[i * g.ny + j - 1] { seen[i * g.ny + j - 1] = true; area.push(i * g.ny + j - 1) }
+            if j + 1 < g.ny && !g.below[(j + 1) * g.nx + i] && !seen[i * g.ny + j + 1] { seen[i * g.ny + j + 1] = true; area.push(i * g.ny + j + 1) }
+        }
+        if !g.is_closed(box) { continue }
+        g.cells.push(box)
+        for a in area { g.owner[a] = g.cells.len().to_u32() }
+        if (box.2 - box.0 + 1) * (box.3 - box.1 + 1) != area.len() { rings.push(g.cells.len() - 1) }
+    }
+    g.open_rings(move rings)
+}
+
+/// A cell can have boxes inside it. Single boxes, such as coloured words, belong to the cell. Around
+/// a whole table it is just a frame, and goes.
+priv fn Grid.open_rings(mut g: Grid, move rings: Vec<u64>) {
+    rings.sort_by_key { r => { let c = g.cells[r]; ((c.2 - c.0 + 1) * (c.3 - c.1 + 1)).to_i64() } }
+    let work: u64 = 0
+    for r in rings {
+        let c = g.cells[r]
+        work += (c.2 - c.0 + 1) * (c.3 - c.1 + 1)
+        if work > MAX_UNITS * 4 { return }
+        let me = (r + 1).to_u32()
+        // Whether two different boxes inside touch.
+        let table = false
+        for i in c.0..=c.2 {
+            for j in c.1..=c.3 {
+                let a = g.owner[i * g.ny + j]
+                if a == me || a == 0 { continue }
+                let right = if i < c.2 { g.owner[(i + 1) * g.ny + j] } else { 0 }
+                let up = if j < c.3 { g.owner[i * g.ny + j + 1] } else { 0 }
+                if right != 0 && right != me && right != a || up != 0 && up != me && up != a { table = true }
+            }
+        }
+        for i in c.0..=c.2 {
+            for j in c.1..=c.3 {
+                let a = g.owner[i * g.ny + j]
+                if table && a == me { g.owner[i * g.ny + j] = 0 }
+                if !table {
+                    if a != 0 && a != me { g.cells[(a - 1).to_u64()] = (1, 1, 0, 0) }
+                    g.owner[i * g.ny + j] = me
+                }
+            }
+        }
+        if table { g.cells[r] = (1, 1, 0, 0) }
+    }
+}
+
+/// Which table each cell belongs to: cells that share a wall are in one.
+priv fn Grid.groups(g: Grid) -> Vec<u64> {
+    let top: Vec<u64> = [i for i in 0..g.cells.len()]
+    for i in 0..g.nx {
+        for j in 0..g.ny {
+            let a = g.owner[i * g.ny + j]
+            if a == 0 { continue }
+            if i + 1 < g.nx { join(mut top, a, g.owner[(i + 1) * g.ny + j]) }
+            if j + 1 < g.ny { join(mut top, a, g.owner[i * g.ny + j + 1]) }
+        }
+    }
+    let out: Vec<u64> = []
+    for i in 0..top.len() { out.push(leader(mut top, i)) }
+    out
+}
+
+priv fn leader(mut top: Vec<u64>, i: u64) -> u64 {
+    let k = i
+    while top[k] != k { top[k] = top[top[k]]; k = top[k] }
+    k
+}
+
+priv fn join(mut top: Vec<u64>, a: u32, b: u32) {
+    if b == 0 || a == b { return }
+    let x = leader(mut top, (a - 1).to_u64())
+    let y = leader(mut top, (b - 1).to_u64())
+    if x < y { top[y] = x } else { top[x] = y }
+}
+
+/// The index of the stretch that holds `v`, when `at` is sorted.
+priv fn slot_of(at: [f64], v: f64) -> Option<u64> {
+    if at.is_empty() || !(v >= at[0] && v <= at[at.len() - 1]) { return .None }
+    let lo: u64 = 0
+    let hi = at.len() - 1
+    while hi - lo > 1 {
+        let mid = (lo + hi) / 2
+        if v < at[mid] { hi = mid } else { lo = mid }
+    }
+    .Some(lo)
+}
+
+pub fn Glyph.middle(g: Glyph) -> (f64, f64) {
+    let rise = (g.up.to_f64() + g.down.to_f64()) / 2.0
+    ((g.x + g.ex) / 2.0 - g.uy.to_f64() * rise, (g.y + g.ey) / 2.0 + g.ux.to_f64() * rise)
+}
+
+/// The characters at these indices as a page of their own.
+pub fn PageText.part(t: PageText, list: [u64]) -> PageText {
+    let out = PageText { glyphs: Vec.with_capacity(list.len()), pool: [] }
+    for i in list {
+        let g = t.glyphs[i]
+        if g.ch >= POOL {
+            out.pool.push(t.pool[(g.ch - POOL).to_u64()].clone())
+            g.ch = POOL + (out.pool.len() - 1).to_u32()
+        }
+        out.glyphs.push(g)
+    }
+    out
+}
+
+pub fn PageText.string(t: PageText) -> str {
+    let at: Vec<u64> = []
+    t.plain(t.gaps(-1.0), [], mut at)
+}
+
+/// The tables that `lines` form, from top to bottom, and for each the characters in its cells. The
+/// text is upright, and so are the boxes.
+pub fn PageText.ruled_tables(t: PageText, lines: [Seg]) -> Vec<(Table, Vec<Vec<u64>>)> {
+    let .Some(g) = Grid.new(lines) else { return [] }
+    g.find_cells()
+    if g.cells.len() < 2 { return [] }
+    let inside: Vec<Vec<u64>> = Vec.from_fn(g.cells.len()) { _ => [] }
+    for i in 0..t.glyphs.len() {
+        let (x, y) = t.glyphs[i].middle()
+        if slot_of(g.xs, x) is .Some(a) && slot_of(g.ys, y) is .Some(b) {
+            let o = g.owner[a * g.ny + b]
+            if o > 0 { inside[(o - 1).to_u64()].push(i) }
+        }
+    }
+    let group = g.groups()
+    let members: Vec<Vec<u64>> = Vec.from_fn(g.cells.len()) { _ => [] }
+    for i in 0..g.cells.len() { if g.cells[i].2 >= g.cells[i].0 { members[group[i]].push(i) } }
+    // The column and row that begins at each ruler, in the table being built.
+    let col_at: Vec<u64> = Vec.filled(g.nx + 1, 0u64)
+    let row_at: Vec<u64> = Vec.filled(g.ny + 1, 0u64)
+    let out: Vec<(Table, Vec<Vec<u64>>)> = []
+    for list in move members {
+        if list.len() < 2 { continue }
+        // Columns and rows begin where some cell of this table does.
+        let cs: Vec<u64> = []
+        let rs: Vec<u64> = []
+        for i in list {
+            let c = g.cells[i]
+            cs.push(c.0)
+            cs.push(c.2 + 1)
+            rs.push(c.1)
+            rs.push(c.3 + 1)
+        }
+        cs = distinct(move cs)
+        rs = distinct(move rs)
+        rs.reverse()
+        let table = Table {
+            bbox: Rect.new(g.xs[cs[0]], g.ys[rs[rs.len() - 1]], g.xs[cs[cs.len() - 1]], g.ys[rs[0]]).list(),
+            rows: rs.len() - 1, cols: cs.len() - 1, cells: [], markdown: "",
+        }
+        for k in 0..cs.len() { col_at[cs[k]] = k }
+        for k in 0..rs.len() { row_at[rs[k]] = k }
+        // Boxes joined by lines, as in a diagram, leave much of the grid open.
+        let covered: u64 = 0
+        for i in list { let c = g.cells[i]; covered += (row_at[c.1] - row_at[c.3 + 1]) * (col_at[c.2 + 1] - col_at[c.0]) }
+        if covered * 10 < table.rows * table.cols * 7 { continue }
+        // From left to right and top to bottom.
+        list.sort_by_key { i => (row_at[g.cells[i].3 + 1] << 32 | col_at[g.cells[i].0]).to_i64() }
+        let chars: Vec<Vec<u64>> = []
+        for i in list {
+            let c = g.cells[i]
+            let col = col_at[c.0]
+            let row = row_at[c.3 + 1]
+            table.cells.push(Cell {
+                row, col, rows: row_at[c.1] - row, cols: col_at[c.2 + 1] - col,
+                bbox: Rect.new(g.xs[c.0], g.ys[c.1], g.xs[c.2 + 1], g.ys[c.3 + 1]).list(), text: t.part(inside[i]).string(),
+            })
+            chars.push(inside[i].clone())
+        }
+        out.push((move table, move chars))
+    }
+    out.sort_by_key { x => 0 - (x.0.bbox[3] * 1000.0).to_i64() }
+    out
+}
+
+/// The numbers in order, each once.
+priv fn distinct(move v: Vec<u64>) -> Vec<u64> {
+    v.sort_by_key { x => x.to_i64() }
+    let out: Vec<u64> = []
+    for x in v { if out.is_empty() || out[out.len() - 1] != x { out.push(x) } }
+    out
+}
+
+// ---- Tables without lines --------------------------------------------------------------------
+
+/// Words of a line up to a wide gap, as the first and last index.
+@derive(Copy)
+priv struct Stretch { from: u64, to: u64, x0: f64, x1: f64 }
+
+/// Parts of a line that are at least one letter height apart.
+priv fn Row.stretches(r: Row) -> Vec<Stretch> {
+    let out: Vec<Stretch> = []
+    for k in 0..r.bits.len() {
+        let b = r.bits[k]
+        let n = out.len()
+        if n > 0 && b.x0 - out[n - 1].x1 < r.size && b.x1 > out[n - 1].x0 - r.size {
+            out[n - 1].to = k + 1
+            out[n - 1].x0 = std.num.min(out[n - 1].x0, b.x0)
+            out[n - 1].x1 = std.num.max(out[n - 1].x1, b.x1)
+        } else { out.push(Stretch { from: k, to: k + 1, x0: b.x0, x1: b.x1 }) }
+    }
+    out
+}
+
+/// Tables found by how words line up in a column of the page. This is guesswork.
+pub fn guessed_tables(columns: [Column]) -> Vec<TableText> {
+    let out: Vec<TableText> = []
+    for c in columns {
+        let parts: Vec<Vec<Stretch>> = []
+        for r in c.rows {
+            // A list is no table, unless its items have numbers.
+            let list = !r.bits.is_empty() && r.marker(true) is .Some(m) && m.number.is_none()
+            parts.push(if list { [] } else { r.stretches() })
+        }
+        // Runs of lines with several parts, close to each other.
+        let from: u64 = 0
+        while from < parts.len() {
+            if parts[from].len() < 2 { from += 1; continue }
+            let to = from + 1
+            while to < parts.len() && parts[to].len() >= 2 && c.rows[to - 1].base - c.rows[to].base < std.num.max(c.rows[to].size, c.rows[to - 1].size) * 2.6 { to += 1 }
+            if to - from >= 2 { if lined_up(c.rows[from..to], parts[from..to]) is .Some(x) { out.push(move x) } }
+            from = to
+        }
+    }
+    out.sort_by_key { x => 0 - (x.table.bbox[3] * 1000.0).to_i64() }
+    out
+}
+
+/// A table out of lines whose parts stand under each other, or none when they do not.
+priv fn lined_up(rows: [Row], parts: [Vec<Stretch>]) -> Option<TableText> {
+    // Where at most a tenth of the lines have text, there is a gap between two columns.
+    let ends: Vec<(f64, i64)> = []
+    for r in parts { for p in r { ends.push((p.x0, 1)); ends.push((p.x1, -1)) } }
+    ends.sort_by_key { e => (e.0 * 1000.0).to_i64() * 2 + (if e.1 > 0 { 1 } else { 0 }) }
+    let allowed = (rows.len() / 10).to_i64()
+    let cuts: Vec<f64> = []
+    let depth: i64 = 0
+    let since: Option<f64> = .None
+    for e in ends {
+        depth += e.1
+        if depth <= allowed && e.1 < 0 && since.is_none() { since = .Some(e.0) }
+        if depth > allowed {
+            if since is .Some(s) && e.0 - s > 2.0 { cuts.push((s + e.0) / 2.0) }
+            since = .None
+        }
+    }
+    if cuts.is_empty() { return .None }
+    let n = cuts.len() + 1
+    let area = Rect.new(rows[0].bits[0].x0, rows[0].bits[0].y0, rows[0].bits[0].x1, rows[0].bits[0].y1)
+    for r in rows { for b in r.bits { area = area.union(Rect.new(b.x0, b.y0, b.x1, b.y1)) } }
+    let out = TableText { table: Table { bbox: area.list(), rows: rows.len(), cols: n, cells: [], markdown: "" }, cells: [] }
+    for k in 0..rows.len() {
+        let low = area.y1
+        let high = area.y0
+        for b in rows[k].bits { low = std.num.min(low, b.y0); high = std.num.max(high, b.y1) }
+        let words: Vec<Vec<Bit>> = Vec.from_fn(n) { _ => [] }
+        for p in parts[k] {
+            let c: u64 = 0
+            while c < cuts.len() && (p.x0 + p.x1) / 2.0 > cuts[c] { c += 1 }
+            for b in p.from..p.to { let w = rows[k].bits[b].clone(); w.fresh = false; words[c].push(move w) }
+        }
+        let c: u64 = 0
+        for list in move words {
+            let text = ""
+            for b in list { if text != "" { text.push(" ") }; text.push(b.text) }
+            let x0 = if c == 0 { area.x0 } else { cuts[c - 1] }
+            let x1 = if c == n - 1 { area.x1 } else { cuts[c] }
+            out.table.cells.push(Cell { row: k, col: c, rows: 1, cols: 1, bbox: Rect.new(x0, low, x1, high).list(), text: move text })
+            out.cells.push(move list)
+            c += 1
+        }
+    }
+    .Some(move out)
+}
+
+// ---- A page ----------------------------------------------------------------------------------
+
+/// The tables on page object `num`, from top to bottom: those with drawn lines, or guessed ones.
+pub fn Doc.tables(d: Doc, num: u32, mut cache: FontCache, lines: bool) -> Vec<Table> fails { Error } {
+    let r = d.read_scope(num, mut cache, ALL_SIDES, Log.new(false, false), Cut.off(), lines)?
+    let Reader { out: t, ink, .. } = move r
+    let _ = t.fix_rtl()
+    let turn = t.turn()
+    t.rotate(turn)
+    let links: Vec<str> = []
+    let areas = d.link_areas(num, turn, mut links)
+    let sheets: Vec<TableText> = []
+    if lines {
+        let segs = [s.turn_by(turn) for s in ink.lines]
+        for x in move t.ruled_tables(segs) { let (table, chars) = move x; sheets.push(t.sheet(move table, chars, cache.fonts, areas)) }
+    } else {
+        t.glyphs = [g for g in t.glyphs if g.ux > 0.9]
+        sheets = guessed_tables(columns_of(t.bits(cache.fonts, areas), []))
+    }
+    let out: Vec<Table> = []
+    for s in move sheets {
+        let text = s.markdown(links.clone())
+        let TableText { table, .. } = move s
+        table.markdown = move text
+        table.turn_back(turn)
+        out.push(move table)
+    }
+    out
+}
+
+pub fn Seg.turn_by(s: Seg, turn: u32) -> Seg {
+    let a = turned(s.x0, s.y0, turn)
+    let b = turned(s.x1, s.y1, turn)
+    Seg { x0: a.0, y0: a.1, x1: b.0, y1: b.1 }
+}
+
+/// Boxes back to where they are on the page.
+priv fn Table.turn_back(mut t: Table, turn: u32) {
+    if turn == 0 { return }
+    let back = (4 - turn) & 3
+    t.bbox = box_from(t.bbox).turned(back).list()
+    for c in mut t.cells { c.bbox = box_from(c.bbox).turned(back).list() }
+}
+
+priv fn box_from(v: [f64]) -> Rect { Rect.new(v[0], v[1], v[2], v[3]) }

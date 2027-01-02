@@ -1,0 +1,408 @@
+/// The reading order of a page: words into lines, lines into columns.
+///
+/// Programs draw a page in any order, so lines are put together by where they are. Columns are found
+/// by the empty stretch between them. The order of drawing only helps to tell columns of text from
+/// pairs such as a label and its value.
+namespace bpypdf
+
+/// Columns inside columns, and places tried for a gap between two columns.
+priv const MAX_SPLITS: u64 = 24
+priv const MAX_TRIES: u64 = 12
+
+/// A word, and how it looks.
+pub struct Bit {
+    pub text: str
+    pub x0: f64, pub y0: f64, pub x1: f64, pub y1: f64
+    /// The height of its baseline.
+    pub base: f64
+    pub size: f64
+    pub bold: bool, pub italic: bool, pub mono: bool
+    /// It begins a line, in the order of drawing.
+    pub fresh: bool
+    /// Index into `Leaf.links` plus one, or zero.
+    pub link: u32
+}
+
+/// A line of text in its column, or a table.
+pub struct Row {
+    pub bits: Vec<Bit>
+    pub x0: f64, pub x1: f64
+    pub base: f64
+    /// Font size of most of its characters.
+    pub size: f64
+    /// Index into `Leaf.sheets` plus one, or zero.
+    pub table: u32
+    pub rtl: bool
+    /// When its first word was drawn.
+    pub turn: u64
+}
+
+/// The lines of one column, from top to bottom.
+pub struct Column { pub rows: Vec<Row>, pub left: f64, pub right: f64 }
+
+/// A table, and for each cell the words in it.
+pub struct TableText { pub table: Table, pub cells: Vec<Vec<Bit>> }
+
+/// A page in reading order, turned so that its text is upright.
+pub struct Leaf {
+    pub columns: Vec<Column>
+    pub sheets: Vec<TableText>
+    pub links: Vec<str>
+    /// Lines in other directions, such as a note along the margin.
+    pub aside: Vec<str>
+    /// The page's edges.
+    pub area: Rect
+}
+
+pub fn Doc.leaf(d: Doc, num: u32, mut cache: FontCache) -> Leaf fails { Error } {
+    let r = d.read_scope(num, mut cache, ALL_SIDES, Log.new(false, false), Cut.off(), true)?
+    let Reader { out: t, ink, .. } = move r
+    let _ = t.fix_rtl()
+    let turn = t.turn()
+    t.rotate(turn)
+    let leaf = Leaf { columns: [], sheets: [], links: [], aside: [], area: d.page_box(num, "CropBox").turned(turn) }
+
+    let areas = d.link_areas(num, turn, mut leaf.links)
+    let used: Vec<bool> = Vec.filled(t.glyphs.len(), false)
+    let segs = [s.turn_by(turn) for s in ink.lines]
+    for x in move t.ruled_tables(segs) {
+        let (table, chars) = move x
+        let full: u64 = 0
+        for c in table.cells { if c.text != "" { full += 1 } }
+        if table.rows < 2 || table.cols < 2 || full < 2 { continue }
+        for list in chars { for k in list { used[k] = true } }
+        leaf.sheets.push(t.sheet(move table, chars, cache.fonts, areas))
+    }
+    let level: Vec<u64> = []
+    let rest: Vec<u64> = []
+    for i in 0..t.glyphs.len() { if !used[i] { if t.glyphs[i].ux > 0.9 { level.push(i) } else { rest.push(i) } } }
+    if !rest.is_empty() {
+        let text = t.part(rest).string()
+        for s in std.text.split(text, "\n") { if s != "" { leaf.aside.push(s.clone()) } }
+    }
+    let bits = t.part(level).bits(cache.fonts, areas)
+    leaf.columns = columns_of(move bits, leaf.sheets)
+    leaf
+}
+
+/// A table with its words. `chars` are the characters in each cell.
+pub fn PageText.sheet(t: PageText, move table: Table, chars: [Vec<u64>], fonts: [Font], areas: [(Rect, u32)]) -> TableText {
+    TableText { table: move table, cells: [words_only(t.part(list).bits(fonts, areas)) for list in chars] }
+}
+
+/// Web links on a page, each with its area and its index in `links` plus one.
+pub fn Doc.link_areas(d: Doc, num: u32, turn: u32, mut links: Vec<str>) -> Vec<(Rect, u32)> {
+    let out: Vec<(Rect, u32)> = []
+    let known: Map<str, u32> = Map.new()
+    let .Some(page) = as_dict(d.at(num)) else { return out }
+    let .Array(list) = d.get(page, "Annots") else { return out }
+    for a in list {
+        if out.len() >= 10_000 { break }
+        let .Some(x) = as_dict(d.resolve(a)) else { continue }
+        if !is_named(x, "Subtype", "Link") { continue }
+        let .Some(act) = d.get_dict(x, "A") else { continue }
+        let .Str(s) = d.get(act, "URI") else { continue }
+        let .Some(v) = x.get("Rect") else { continue }
+        let .Some(r) = d.read_rect(v) else { continue }
+        if !(r.x0 > -1.0e6 && r.y0 > -1.0e6 && r.x1 < 1.0e6 && r.y1 < 1.0e6) { continue }
+        let .Some(url) = link_target(s) else { continue }
+        // A link over two lines has an area for each.
+        let n = known.lookup(url) ?? 0
+        if n == 0 { n = links.len().to_u32() + 1; known.insert(url.clone(), n); links.push(move url) }
+        out.push((r.turned(turn), n))
+    }
+    out
+}
+
+/// An address that is safe to write into Markdown, or none for scripts, files and the like.
+priv fn link_target(s: [u8]) -> Option<str> {
+    let low = std.text.ascii_lower_str(std.text.from_utf8_lossy(s[..std.num.min(s.len(), 8)]))
+    if !(low.starts_with("http://") || low.starts_with("https://") || low.starts_with("mailto:")) || s.len() > 4096 { return .None }
+    let out = ""
+    for b in s {
+        if b > 32 && b < 127 && b != '<' && b != '>' && b != '(' && b != ')' && b != '\\' && b != '"' && b != '`' && b != '|' { out.push_byte(b) }
+        else { out.push_byte('%'); out.push_byte(HEX_UP[(b >> 4).to_u64()]); out.push_byte(HEX_UP[(b & 15).to_u64()]) }
+    }
+    .Some(move out)
+}
+
+priv fn words_only(move list: Vec<(Bit, bool)>) -> Vec<Bit> {
+    let out: Vec<Bit> = []
+    for x in move list { let (b, _) = move x; out.push(move b) }
+    out
+}
+
+priv fn Bit.empty() -> Bit { Bit { text: "", x0: 0.0, y0: 0.0, x1: 0.0, y1: 0.0, base: 0.0, size: 0.0, bold: false, italic: false, mono: false, fresh: false, link: 0 } }
+
+/// A number that is safe to count with. Files can put text anywhere.
+priv fn tame(v: f64) -> f64 { if v.is_nan() { 0.0 } else { std.num.clamp(v, -1.0e7, 1.0e7) } }
+
+/// Blanks inside one character of the font, such as a mapping to two letters with a space.
+priv fn tidy(s: str) -> str {
+    let clean = true
+    for c in s.chars() { let v: u32 = c; if is_blank(v) || v < 32 || v == 0x85 || v == 0x2028 || v == 0x2029 { clean = false } }
+    if clean { return s.clone() }
+    let out = ""
+    let gap = false
+    for c in s.chars() {
+        let v: u32 = c
+        if is_blank(v) || v >= 28 && v < 32 || v == 0x85 || v == 0x2028 || v == 0x2029 { gap = out != ""; continue }
+        if gap { out.push(" "); gap = false }
+        out.push_scalar(v)
+    }
+    out
+}
+
+/// The words, as `words` gives them, with what Markdown needs to know.
+pub fn PageText.bits(t: PageText, fonts: [Font], areas: [(Rect, u32)]) -> Vec<(Bit, bool)> {
+    let gaps = t.gaps(-1.0)
+    let out: Vec<(Bit, bool)> = []
+    // Links by height, so that a word is only compared with those near it.
+    let low = 1.0e9
+    let high = -1.0e9
+    for a in areas { low = std.num.min(low, a.0.y0); high = std.num.max(high, a.0.y1) }
+    let step = std.num.max((high - low) / 255.0, 0.01)
+    let bands: Vec<Vec<u64>> = Vec.from_fn(if areas.is_empty() { 0 } else { 257 }) { _ => [] }
+    for k in 0..areas.len() {
+        for b in ((areas[k].0.y0 - low) / step).to_u64()..=((areas[k].0.y1 - low) / step).to_u64() { bands[b].push(k) }
+    }
+    let now = Bit.empty()
+    let fresh = true
+    let area = Rect.new(0.0, 0.0, 0.0, 0.0)
+    let rtl = false
+    for i in 0..=t.glyphs.len() {
+        let stop = i == t.glyphs.len()
+        if !stop && gaps[i] == Gap.Drop { continue }
+        if (stop || gaps[i] != Gap.None || is_blank(t.glyphs[i].ch)) && now.text != "" {
+            now.x0 = tame(area.x0)
+            now.y0 = tame(area.y0)
+            now.x1 = tame(area.x1)
+            now.y1 = tame(area.y1)
+            let x = (area.x0 + area.x1) / 2.0
+            let y = (area.y0 + area.y1) / 2.0
+            if !areas.is_empty() && y >= low && y <= high {
+                for k in bands[((y - low) / step).to_u64()] { let a = areas[k]; if x >= a.0.x0 && x <= a.0.x1 && y >= a.0.y0 && y <= a.0.y1 { now.link = a.1; break } }
+            }
+            now.text = tidy(now.text)
+            if now.text != "" { out.push((std.mem.replace(mut now, Bit.empty()), rtl)) } else { now = Bit.empty() }
+        }
+        if stop { break }
+        if gaps[i] == Gap.Line { fresh = true }
+        let g = t.glyphs[i]
+        if g.ch == 0 || is_blank(g.ch) { continue }
+        if now.text == "" {
+            area = g.box_of()
+            now.base = tame(g.y)
+            now.size = std.num.clamp(tame(g.size.to_f64()), 0.1, 1.0e5)
+            now.bold = fonts[g.font.to_u64()].bold
+            now.italic = fonts[g.font.to_u64()].italic
+            now.mono = fonts[g.font.to_u64()].mono
+            now.fresh = std.mem.replace(mut fresh, false)
+            rtl = is_rtl(g.ch)
+        } else { area = area.union(g.box_of()) }
+        t.push_char(mut now.text, g.ch)
+    }
+    out
+}
+
+/// Whether `next` can go on in a line that ends at `end`, for text in the direction of `rtl`.
+priv fn near(x0: f64, x1: f64, next0: f64, next1: f64, size: f64, rtl: bool) -> bool {
+    let gap = if rtl { x0 - next1 } else { next0 - x1 }
+    gap > -0.35 * size && gap < 1.2 * size
+}
+
+priv fn Row.of(move b: Bit, rtl: bool, turn: u64) -> Row {
+    Row { x0: b.x0, x1: b.x1, base: b.base, size: b.size, table: 0, rtl, turn, bits: [move b] }
+}
+
+priv fn Row.add(mut r: Row, move b: Bit) {
+    r.x0 = std.num.min(r.x0, b.x0)
+    r.x1 = std.num.max(r.x1, b.x1)
+    r.bits.push(move b)
+}
+
+/// The size and height of most characters in the line.
+priv fn Row.settle(mut r: Row) {
+    let best: u64 = 0
+    for b in r.bits {
+        let n: u64 = 0
+        for c in r.bits { if c.size > b.size * 0.97 && c.size < b.size * 1.03 { n += c.text.len() } }
+        if n > best { best = n; r.size = b.size; r.base = b.base }
+        // Long lines are not worth the time; their beginning is enough.
+        if r.bits.len() > 60 { break }
+    }
+}
+
+/// Words into lines, and lines into columns.
+pub fn columns_of(move bits: Vec<(Bit, bool)>, sheets: [TableText]) -> Vec<Column> {
+    let rows: Vec<Row> = []
+    let backwards: u64 = 0
+    let count: u64 = 0
+    for x in move bits {
+        let (b, rtl) = move x
+        count += 1
+        if rtl { backwards += 1 }
+        let n = rows.len()
+        if n > 0 {
+            let big = std.num.max(rows[n - 1].size, b.size)
+            let off = rows[n - 1].base - b.base
+            if off < 0.45 * big && off > -0.45 * big && near(rows[n - 1].x0, rows[n - 1].x1, b.x0, b.x1, big, rtl && rows[n - 1].rtl) {
+                rows[n - 1].add(move b)
+                continue
+            }
+        }
+        rows.push(Row.of(move b, rtl, count))
+    }
+    for r in mut rows { r.settle() }
+    rows = join_level(move rows, true)
+    for k in 0..sheets.len() {
+        let b = sheets[k].table.bbox
+        rows.push(Row { bits: [], x0: b[0], x1: b[2], base: b[3], size: 1.0, table: (k + 1).to_u32(), rtl: false, turn: count })
+    }
+    let order: Vec<u64> = [i for i in 0..rows.len()]
+    order.sort_by_key { i => 0 - (rows[i].base * 1000.0).to_i64() }
+    let parts: Vec<Vec<u64>> = []
+    split(rows, move order, 0, backwards * 2 > count, mut parts)
+
+    let spare: Vec<Option<Row>> = []
+    for r in move rows { spare.push(.Some(move r)) }
+    let out: Vec<Column> = []
+    for p in parts {
+        let mine: Vec<Row> = []
+        for i in p { if spare[i].take() is .Some(r) { mine.push(move r) } }
+        mine = join_level(move mine, false)
+        let s = Column { rows: [], left: 1.0e12, right: -1.0e12 }
+        for r in mine { if r.table == 0 { s.left = std.num.min(s.left, r.x0); s.right = std.num.max(s.right, r.x1) } }
+        s.rows = move mine
+        out.push(move s)
+    }
+    out
+}
+
+/// Joins lines at the same height: only those next to each other when `close`, otherwise all. The
+/// result goes from top to bottom.
+priv fn join_level(move rows: Vec<Row>, close: bool) -> Vec<Row> {
+    let order: Vec<u64> = [i for i in 0..rows.len()]
+    order.sort_by_key { i => 0 - (rows[i].base * 1000.0).to_i64() }
+    let spare: Vec<Option<Row>> = []
+    let keys: Vec<(f64, f64, f64, u32, bool)> = [(r.base, r.size, r.x0, r.table, r.rtl) for r in rows]
+    for r in move rows { spare.push(.Some(move r)) }
+    let out: Vec<Row> = []
+    let i: u64 = 0
+    while i < order.len() {
+        let first = keys[order[i]]
+        let end = i + 1
+        // A table stands alone.
+        while first.3 == 0 && end < order.len() {
+            let k = keys[order[end]]
+            if k.3 != 0 || first.0 - k.0 > 0.4 * std.num.max(first.1, k.1) { break }
+            end += 1
+        }
+        let level: Vec<u64> = order[i..end].to_vec()
+        let back: u64 = 0
+        for k in level { if keys[k].4 { back += 1 } }
+        let rtl = back * 2 > level.len()
+        level.sort_by_key { k => { let v = (keys[k].2 * 1000.0).to_i64(); if rtl { 0 - v } else { v } } }
+        let begun = false
+        for k in level {
+            let .Some(r) = spare[k].take() else { continue }
+            let n = out.len()
+            if begun && (!close || near(out[n - 1].x0, out[n - 1].x1, r.x0, r.x1, std.num.max(out[n - 1].size, r.size), rtl)) {
+                out[n - 1].turn = std.num.min(out[n - 1].turn, r.turn)
+                for b in move r.bits { out[n - 1].add(move b) }
+                out[n - 1].settle()
+            } else { out.push(move r); begun = true }
+        }
+        i = end
+    }
+    out
+}
+
+/// Puts `list`, which goes from top to bottom, into reading order as parts that each are one column.
+priv fn split(rows: [Row], move list: Vec<u64>, depth: u64, rtl: bool, mut out: Vec<Vec<u64>>) {
+    if list.is_empty() { return }
+    if list.len() >= 4 && depth < MAX_SPLITS {
+        if find_columns(rows, list) is .Some(c) {
+            let (at, from, to) = c
+            let left = [i for i in list[from..to] if rows[i].x0 < at]
+            let right = [i for i in list[from..to] if rows[i].x0 >= at]
+            split(rows, list[..from].to_vec(), depth + 1, rtl, mut out)
+            if rtl {
+                split(rows, move right, depth + 1, rtl, mut out)
+                split(rows, move left, depth + 1, rtl, mut out)
+            } else {
+                split(rows, move left, depth + 1, rtl, mut out)
+                split(rows, move right, depth + 1, rtl, mut out)
+            }
+            split(rows, list[to..].to_vec(), depth + 1, rtl, mut out)
+            return
+        }
+    }
+    out.push(move list)
+}
+
+/// The left edge of a second column, and which lines of `list` lie beside each other there.
+priv fn find_columns(rows: [Row], list: [u64]) -> Option<(f64, u64, u64)> {
+    let sizes: Vec<f64> = [rows[i].size for i in list if rows[i].table == 0]
+    if sizes.len() < 4 { return .None }
+    sizes.sort_by_key { v => (v * 1000.0).to_i64() }
+    let size = sizes[sizes.len() / 2]
+    // Lines of a column begin at the same place.
+    let xs: Vec<f64> = [rows[i].x0 for i in list]
+    xs.sort_by_key { v => (v * 1000.0).to_i64() }
+    let tries: Vec<(f64, u64)> = []
+    let i: u64 = 0
+    while i < xs.len() {
+        let end = i
+        while end < xs.len() && xs[end] - xs[i] <= 2.0 { end += 1 }
+        if end - i >= 2 && xs[i] > xs[0] + size { tries.push((xs[i], end - i)) }
+        i = end
+    }
+    tries.sort_by_key { t => 0 - t.1.to_i64() }
+    let best: Option<(f64, u64, u64)> = .None
+    let score: u64 = 0
+    for k in 0..std.num.min(tries.len(), MAX_TRIES) {
+        let at = tries[k].0 - 0.01
+        let from: u64 = 0
+        for j in 0..=list.len() {
+            let crosses = if j < list.len() { let r = rows[list[j]]; r.x0 < at && r.x1 > at - size * 0.9 } else { true }
+            if !crosses { continue }
+            if j > from + 3 {
+                let n = worth(rows, list[from..j], at)
+                if n > score { score = n; best = .Some((at, from, j)) }
+            }
+            from = j + 1
+        }
+    }
+    best
+}
+
+/// How good it is to read these lines as two columns that meet at `at`. Zero means they are not.
+priv fn worth(rows: [Row], list: [u64], at: f64) -> u64 {
+    let n: [u64; 2] = [0; 2]
+    let wordy: [u64; 2] = [0; 2]
+    let top: [f64; 2] = [-1.0e12; 2]
+    let low: [f64; 2] = [1.0e12; 2]
+    for i in list {
+        let r = rows[i]
+        let s: u64 = if r.x0 < at { 0 } else { 1 }
+        n[s] += 1
+        if r.bits.len() >= 4 || r.table > 0 { wordy[s] += 1 }
+        top[s] = std.num.max(top[s], r.base)
+        low[s] = std.num.min(low[s], r.base)
+    }
+    if n[0] < 2 || n[1] < 2 { return 0 }
+    // They have to be beside each other, not one below the other.
+    let shared = std.num.min(top[0], top[1]) - std.num.max(low[0], low[1])
+    if shared < 0.5 * std.num.min(top[0] - low[0], top[1] - low[1]) { return 0 }
+    // Full sentences on both sides are columns. Otherwise it depends on how the page was made: text
+    // in columns is drawn one column after the other, and pairs are drawn line by line.
+    if !(n[0] >= 3 && n[1] >= 3 && wordy[0] * 2 > n[0] && wordy[1] * 2 > n[1]) {
+        let drawn = list.to_vec()
+        drawn.sort_by_key { i => rows[i].turn.to_i64() }
+        let changes: u64 = 0
+        for k in 1..drawn.len() { if (rows[drawn[k]].x0 < at) != (rows[drawn[k - 1]].x0 < at) { changes += 1 } }
+        if changes > 1 + list.len() / 10 { return 0 }
+    }
+    std.num.min(n[0], n[1]) * 1000 + n[0] + n[1]
+}

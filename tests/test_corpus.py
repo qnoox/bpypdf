@@ -15,6 +15,7 @@ from PIL import ImageOps
 
 import bpypdf
 from conftest import CORPUS
+from samples import shown
 
 pypdf = pytest.importorskip("pypdf")
 FILES = sorted(str(p.relative_to(CORPUS)) for p in CORPUS.rglob("*.pdf"))
@@ -245,3 +246,42 @@ def test_xmp(name):
     for key in dir(type(theirs.xmp_metadata)):
         if key.startswith(("dc_", "pdf_", "pdfaid_", "xmp_", "xmpmm_", "custom_")):
             assert getattr(ours.xmp_metadata, key) == getattr(theirs.xmp_metadata, key), key
+
+
+#: A scan whose letters stand so far apart that what makes a word depends on the order.
+SCAN = "issue-301.pdf"
+BULLET = re.compile("[•◦▪▫●○■□‣⁃∙·\uf000-\uf0ffo*–-]")
+
+
+@EACH
+def test_markdown_has_the_same_words(name):
+    """Every word once, also after a Markdown parser has read the result."""
+    ours, _, _ = both(name)
+
+    def words(text: str) -> Counter[str]:
+        return Counter("-" if BULLET.fullmatch(w) else w for w in text.replace("\0", "").split())
+
+    for page in ours.pages:
+        plain, seen = words(page.extract_text()), words(shown(page.to_markdown()))
+        lost, new = plain - seen, seen - plain
+        # Halves of a word that a line break split are one word now, with or without the hyphen.
+        for w in new:
+            assert name == SCAN or any(a.endswith(("-", "\xad")) and w in (a + b, a[:-1] + b) for a in lost for b in lost), w
+        assert name == SCAN or sum(new.values()) * 2 == sum(lost.values())
+    # All pages together have the same letters as each on its own.
+    letters = [re.sub(r"[\W_]", "", text) for text in (shown(ours.to_markdown()), "".join(shown(p.to_markdown()) for p in ours.pages))]
+    assert Counter(letters[0]) == Counter(letters[1])
+
+
+@EACH
+def test_tables_hold_text_of_the_page(name):
+    ours, _, _ = both(name)
+    for page in ours.pages:
+        letters = Counter(re.sub(r"\s", "", page.extract_text()))
+        for lines in (True, False):
+            for t in page.find_tables(lines=lines):
+                assert {len(row) for row in t.rows} == {len(t.rows[0])}
+                assert not Counter(re.sub(r"\s", "", "".join(c.text for c in t.cells))) - letters
+                places = [(r, c) for x in t.cells for r in range(x.row, x.row + x.rows) for c in range(x.column, x.column + x.columns)]
+                assert len(places) == len(set(places))
+                assert all(0 <= r < len(t.rows) and 0 <= c < len(t.rows[0]) for r, c in places)

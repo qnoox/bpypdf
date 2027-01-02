@@ -10,7 +10,7 @@ pub fn is_blank(ch: u32) -> bool { ch == 32 || ch == 0xa0 || ch >= 0x2000 && ch 
 
 /// Hebrew, Arabic and the other right-to-left letters.
 @inline
-priv fn is_rtl(ch: u32) -> bool {
+pub fn is_rtl(ch: u32) -> bool {
     ch >= 0x590 && ch < 0x900 && !(ch >= 0x660 && ch < 0x66a) || ch >= 0xfb1d && ch < 0xfe00 || ch >= 0xfe70 && ch < 0xff00
 }
 
@@ -75,7 +75,7 @@ pub fn PageText.gaps(t: PageText, space: f64) -> Vec<Gap> {
 }
 
 /// The same character at almost the same place.
-priv fn Glyph.is_twin(a: Glyph, b: Glyph) -> bool {
+pub fn Glyph.is_twin(a: Glyph, b: Glyph) -> bool {
     if a.ch != b.ch { return false }
     let near = a.size.to_f64() * 0.12
     let dx = a.x - b.x
@@ -83,7 +83,7 @@ priv fn Glyph.is_twin(a: Glyph, b: Glyph) -> bool {
     dx < near && dx > 0.0 - near && dy < near && dy > 0.0 - near
 }
 
-priv fn PageText.push_char(t: PageText, mut out: str, ch: u32) {
+pub fn PageText.push_char(t: PageText, mut out: str, ch: u32) {
     if ch == 0 { return }
     if ch >= POOL { out.push(t.pool[(ch - POOL).to_u64()]); return }
     out.push_scalar(ch)
@@ -128,7 +128,7 @@ pub fn PageText.fix_rtl(mut t: PageText) -> Vec<(u64, u64)> {
 
 /// The page as plain text, in the order it is drawn. `at` gets the place in the text where each
 /// run begins; the space or line break before a run belongs to the one before it.
-priv fn PageText.plain(t: PageText, gaps: Vec<Gap>, runs: [Run], mut at: Vec<u64>) -> str {
+pub fn PageText.plain(t: PageText, gaps: Vec<Gap>, runs: [Run], mut at: Vec<u64>) -> str {
     let next: u64 = 0
     let out = std.text.with_capacity(t.glyphs.len() + 16)
     // Written only once another character follows, so no line starts or ends with a space.
@@ -167,7 +167,7 @@ pub struct Word {
     pub font: u64
 }
 
-priv fn round3(v: f64) -> f64 {
+pub fn round3(v: f64) -> f64 {
     if v > 1.0e12 || v < -1.0e12 || v.is_nan() { return 0.0 }
     let s = if v < 0.0 { v * 1000.0 - 0.5 } else { v * 1000.0 + 0.5 }
     s.to_i64().to_f64() / 1000.0
@@ -338,7 +338,7 @@ priv fn PageText.hit(t: PageText, gaps: Vec<Gap>, page: u64, a: u64, b: u64) -> 
     Hit { page, text, rects }
 }
 
-priv fn Rect.list(r: Rect) -> Vec<f64> { [round3(r.x0), round3(r.y0), round3(r.x1), round3(r.y1)] }
+pub fn Rect.list(r: Rect) -> Vec<f64> { [round3(r.x0), round3(r.y0), round3(r.x1), round3(r.y1)] }
 
 // ---- On documents ----------------------------------------------------------------------------
 

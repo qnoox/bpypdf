@@ -15,7 +15,7 @@
 </picture>
 
 - **Faster.** Text comes out tens of times faster, and threads help because the engine runs without the GIL.
-- **More useful.** Word positions, search, `audit()`, `sanitize()`, form filling by name and a command line tool.
+- **More useful.** Markdown, tables, redaction, word positions, search, `audit()`, `sanitize()`, form filling by name and a command line tool.
 - **Cleaner.** No runtime dependencies. One small binary for every Python version, fully typed.
 - **Safer.** The parser has no way to open a file, use the network or start a process: the compiler refuses to build
   it if it tries.
@@ -68,6 +68,27 @@ pages = reader.extract_text()
 # Columns stay where they are on the page
 print(reader.pages[0].extract_text(extraction_mode="layout"))
 ```
+
+### Get Markdown and tables
+
+```python
+import csv
+
+from bpypdf import PdfReader
+
+reader = PdfReader("report.pdf")
+with open("report.md", "w", encoding="utf-8") as f:
+    f.write(reader.to_markdown(headers=False))  # without repeated headers, footers and page numbers
+
+for page in reader.pages:
+    for table in page.find_tables():
+        with open("table.csv", "w", newline="") as f:
+            csv.writer(f).writerows(table.rows)
+```
+
+Headings, paragraphs, lists, tables, code, bold, italic and links are kept, and columns are read one after the other. It works from how the
+page looks, so check the result when it matters. Scanned pages have no text to read. Tables are found by the lines drawn around them;
+`find_tables(lines=False)` guesses those without.
 
 ### Find words and where they are
 
@@ -180,6 +201,7 @@ for page in PdfReader("report.pdf").pages:
 ```sh
 bpypdf info report.pdf
 bpypdf text report.pdf --pages 1-3,last --layout
+bpypdf markdown report.pdf --no-headers
 bpypdf search report.pdf "total revenue"
 bpypdf merge cover.pdf "report.pdf[2-]" -o book.pdf --bookmarks
 bpypdf split report.pdf -o parts --every 2
@@ -231,6 +253,7 @@ Opening is not faster for every file. bpypdf reads all objects at once, where py
 | Word positions and search | | ✓ |
 | `audit()` and `sanitize()` | | ✓ |
 | Redaction of words and areas | | ✓ |
+| Markdown, and tables with their cells | | ✓ |
 | Text of all pages in parallel | | ✓ |
 | Images without Pillow | | ✓ |
 | Command line tool | | ✓ |

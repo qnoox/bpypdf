@@ -84,6 +84,10 @@ pub struct Font {
     pub widths: Vec<f64>
     pub missing: f64
     pub vertical: bool
+    pub bold: bool
+    pub italic: bool
+    /// All characters are equally wide.
+    pub mono: bool
     pub ascent: f64
     pub descent: f64
     pub space: f64
@@ -215,6 +219,27 @@ priv fn put_glyph(mut m: CodeMap, code: u32, name: str) {
 }
 
 /// The base font name without a subset prefix such as `ABCDEF+`.
+/// Whether a font is bold, by the names that type designers and TeX use.
+priv fn is_bold(name: str) -> bool {
+    let n = std.text.ascii_lower_str(name)
+    for s in ["bold", "black", "heavy", "demi", "-medi", "cmbx", "cmb10", "sfbx", "-bd"] { if n.contains(s) && !n.contains("-medium") { return true } }
+    false
+}
+
+priv fn is_mono(name: str) -> bool {
+    let n = std.text.ascii_lower_str(name)
+    for s in ["courier", "mono", "consol", "menlo", "monaco", "typewriter", "inconsolata", "cmtt", "sftt", "cmsltt", "cmitt", "nimbusmonl", "sourcecode", "firacode", "lettergothic", "terminal", "fixed"] {
+        if n.contains(s) && !n.contains("monotype") { return true }
+    }
+    false
+}
+
+priv fn is_italic(name: str) -> bool {
+    let n = std.text.ascii_lower_str(name)
+    for s in ["italic", "oblique", "slanted", "ital", "cmti", "cmsl", "cmbxti", "sfti", "sfsl"] { if n.contains(s) { return true } }
+    n.ends_with("-it") || n.ends_with("-boldit")
+}
+
 priv fn plain_name(name: str) -> str {
     let b: [u8] = name
     if b.len() > 7 && b[6] == '+' { return std.text.from_utf8_lossy(b[7..]) }
@@ -244,8 +269,11 @@ pub fn core_width(table: u64, c: u64) -> f64 {
 pub fn Doc.read_font(d: Doc, x: Dict) -> Font fails { Error } {
     let f = Font {
         name: plain_name(d.get_text(x, "BaseFont")), wide: false, spaces: [], text: CodeMap.new(), utf16: false, guess: false, cids: [],
-        widths: [], missing: 0.0, vertical: false, ascent: 0.75, descent: -0.25, space: 0.0,
+        widths: [], missing: 0.0, vertical: false, bold: false, italic: false, mono: false, ascent: 0.75, descent: -0.25, space: 0.0,
     }
+    f.bold = is_bold(f.name)
+    f.italic = is_italic(f.name)
+    f.mono = is_mono(f.name)
     let kind = d.get_name(x, "Subtype")
     let spaces: Vec<(u64, u32, u32)> = []
     let ignore = CodeMap.new()
@@ -273,6 +301,9 @@ priv fn Doc.read_metrics(d: Doc, desc: Dict, mut f: Font) {
     if down > 0.0 { down = 0.0 - down }
     if down < -50.0 && down > -800.0 { f.descent = down / 1000.0 }
     f.missing = std.num.clamp(as_num(d.get(desc, "MissingWidth")) ?? 0.0, 0.0, 5000.0) / 1000.0
+    let flags = d.get_int(desc, "Flags") ?? 0
+    if (flags & 64) != 0 { f.italic = true }
+    if (flags & 262144) != 0 || (as_num(d.get(desc, "FontWeight")) ?? 0.0) >= 600.0 { f.bold = true }
 }
 
 priv fn Doc.read_simple_font(d: Doc, x: Dict, kind: str, mut f: Font) fails { Error } {

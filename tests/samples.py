@@ -98,3 +98,23 @@ HOSTILE = {
 
 def hostile() -> bytes:
     return pages(line("Looks harmless"), **HOSTILE)  # type: ignore[arg-type]
+
+
+def shown(text: str) -> str:
+    """What a reader of the Markdown sees, with list markers as they were written."""
+    from markdown_it import MarkdownIt
+
+    out = []
+    for t in MarkdownIt("commonmark").enable(["table", "strikethrough"]).parse(text):
+        if t.type == "inline":
+            for c in t.children:
+                assert c.type not in ("html_inline", "image"), c
+                out.append("\n" if c.type in ("softbreak", "hardbreak") else c.content if c.type in ("text", "code_inline") else "")
+        elif t.type in ("fence", "code_block"):
+            out.append(t.content)
+        elif t.type == "list_item_open":
+            out.append(f"{t.info}{t.markup} " if t.info else "- ")
+        assert t.type not in ("html_block", "hr", "blockquote_open"), t
+        if (t.nesting <= 0 and t.type not in ("inline",)) or t.type == "inline":
+            out.append("\n")
+    return "".join(out)

@@ -40,6 +40,9 @@ def hide(r: PdfReader) -> None:
             return
         except errors.RedactionError as e:
             refused = str(e)
+        except ValueError as e:
+            # A damaged file can put a word anywhere, and areas have a limit.
+            assert "below a billion" in str(e)  # noqa: PT017
         assert "still be found" not in refused and "could not be removed" not in refused
         w.to_bytes()
 
@@ -52,8 +55,12 @@ def use(data: bytes) -> None:
     r.extract_text()
     r.extract_text("layout")
     r.search("a")
+    r.to_markdown(headers=False)
     for p in r.pages[:5]:
         p.extract_words()
+        p.to_markdown()
+        p.find_tables()
+        p.find_tables(lines=False)
         seen: list[str] = []
         text = p.extract_text(
             visitor_text=lambda t, *_: seen.append(t),  # noqa: B023
