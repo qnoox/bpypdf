@@ -1,0 +1,2 @@
+# The same bytes on every system. Windows would turn line ends into CRLF otherwise.
+* text=auto eol=lf

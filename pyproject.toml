@@ -12,6 +12,8 @@ license-files = ["LICENSE", "THIRD_PARTY.md", "licenses/*"]
 keywords = ["pdf", "pypdf", "blood", "text extraction", "merge", "encrypt"]
 classifiers = [
     "Development Status :: 3 - Alpha",
+    "Operating System :: MacOS",
+    "Operating System :: Microsoft :: Windows",
     "Operating System :: POSIX :: Linux",
     "Programming Language :: Python :: 3",
     "Topic :: Text Processing",
@@ -28,6 +30,8 @@ bpypdf = "bpypdf.__main__:main"
 
 [project.urls]
 Repository = "https://github.com/qnoox/bpypdf"
+Issues = "https://github.com/qnoox/bpypdf/issues"
+Changelog = "https://github.com/qnoox/bpypdf/blob/main/CHANGELOG.md"
 
 [tool.hatch.version]
 path = "python/bpypdf/_version.py"
@@ -39,7 +43,7 @@ packages = ["python/bpypdf"]
 path = "tools/hatch_build.py"
 
 [tool.hatch.build.targets.sdist]
-include = ["core", "cabi", "python", "tools", "tests", "bench", "docs", "workspace.blood", "package.lock", "LICENSE", "THIRD_PARTY.md", "licenses", "README.md"]
+include = ["core", "cabi", "python", "tools", "tests", "bench", "docs", "workspace.blood", "package.lock", "LICENSE", "THIRD_PARTY.md", "licenses", "README.md", "CHANGELOG.md"]
 exclude = ["tests/corpus", "*.so", "*.dylib", "*.dll"]
 
 [tool.pytest.ini_options]

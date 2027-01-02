@@ -1,17 +1,154 @@
-# Sends the wheel that is attached to a release to PyPI. It runs when a release is published, and never
-# otherwise. PyPI trusts this file in this repository, so there is no password or token to keep or lose.
-name: Publish to PyPI
+# Releases bpypdf. It starts when a new version number reaches main, or by hand on the Actions page, and
+# never for other changes. It builds the packages, tests each one on the system it is for, and then waits
+# for a yes. Only after that do PyPI and the releases page get anything.
+#
+# PyPI trusts this file in this repository, so there is no password or token to keep or lose. Every
+# download has a fixed version and a checksum.
+name: Release
 
 on:
-  release:
-    types: [published]
+  push:
+    branches: [main]
+    paths: [python/bpypdf/_version.py]
+  workflow_dispatch:
 
 permissions: {}
 
+defaults:
+  run:
+    shell: bash
+
+env:
+  UV_PYTHON_PREFERENCE: only-managed
+  UV_PYTHON_INSTALL_BIN: "0"
+
 jobs:
+  version:
+    name: Check the version
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      actions: read
+      contents: read
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: It is new, and CHANGELOG.md describes it
+        id: version
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          version=$(sed -n 's/^__version__ = "\([0-9]*\.[0-9]*\.[0-9]*\)"$/\1/p' python/bpypdf/_version.py)
+          [ -n "$version" ] || { echo "::error::_version.py has no version like 1.2.3"; exit 1; }
+          tags=$(gh api "repos/$GITHUB_REPOSITORY/git/matching-refs/tags/v$version" --jq '.[].ref')
+          if grep -qxF "refs/tags/v$version" <<< "$tags"; then
+            echo "::error::Version $version is out already. Write a new number into python/bpypdf/_version.py."; exit 1
+          fi
+          python3 tools/notes.py "$version"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+      - name: Nothing goes out without a yes
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          people=$(gh api "repos/$GITHUB_REPOSITORY/environments/pypi" \
+            --jq '[.protection_rules[]? | select(.type == "required_reviewers") | .reviewers[]] | length') || people=0
+          if [ "$people" = 0 ]; then
+            echo "::error::Add a required reviewer under Settings > Environments > pypi. Without one, this would not wait for a yes."; exit 1
+          fi
+
+  build:
+    name: Build for ${{ matrix.system }}
+    needs: version
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    strategy:
+      matrix:
+        include:
+          - { system: Linux, runner: ubuntu-24.04, targets: linux-x64 linux-arm64 }
+          - { system: macOS, runner: macos-15, targets: macos-arm64 macos-x64 }
+          - { system: Windows, runner: windows-2025, targets: windows-x64 }
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Get the linker for both kinds of Linux
+        if: matrix.system == 'Linux'
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -qq --no-install-recommends clang-18 lld-18 gcc-aarch64-linux-gnu libc6-dev-arm64-cross
+          echo /usr/lib/llvm-18/bin >> "$GITHUB_PATH"
+      - name: Get uv and Blood
+        run: sh tools/setup.sh build/setup blood
+      - name: Build
+        env:
+          TARGETS: ${{ matrix.targets }}
+        run: |
+          export PATH="$PWD/build/setup/blood/bin:$PWD/build/setup:$PATH"
+          for target in $TARGETS; do
+            BPYPDF_TARGET=$target uv build --wheel --python 3.13 --build-constraints tools/lock/build.txt --require-hashes
+          done
+          ls -l dist
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: packages-${{ matrix.system }}
+          path: dist/*.whl
+          if-no-files-found: error
+          retention-days: 7
+
+  test:
+    name: Test on ${{ matrix.name }}
+    needs: [version, build]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: Linux, system: Linux, runner: ubuntu-24.04 }
+          - { name: Linux on ARM, system: Linux, runner: ubuntu-24.04-arm }
+          - { name: macOS, system: macOS, runner: macos-15 }
+          - { name: macOS on Intel, system: macOS, runner: macos-15-intel }
+          - { name: Windows, system: Windows, runner: windows-2025 }
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: packages-${{ matrix.system }}
+          path: dist
+      - name: Get uv
+        run: sh tools/setup.sh build/setup
+      - name: Install the package and run every test, on the oldest and the newest Python
+        env:
+          VERSION: ${{ needs.version.outputs.version }}
+        run: |
+          export PATH="$PWD/build/setup:$PATH"
+          # Only the package is tested. The sources would hide a file that it lacks.
+          rm -rf python/bpypdf
+          for python in 3.10 3.14; do
+            export VIRTUAL_ENV="$PWD/build/$python"
+            uv venv --quiet --python "$python" "build/$python"
+            uv pip install --quiet --only-binary :all: --require-hashes -r tools/lock/test.txt
+            uv pip install --no-deps --no-index --find-links dist "bpypdf==$VERSION"
+            uv run --no-project --active python tools/get_corpus.py
+            uv run --no-project --active python -m pytest -q -n auto --dist loadgroup -o pythonpath=tests
+          done
+
   pypi:
+    name: Send to PyPI
+    needs: [version, test]
     runs-on: ubuntu-24.04
     timeout-minutes: 10
+    concurrency: pypi
     environment:
       name: pypi
       url: https://pypi.org/project/bpypdf/
@@ -19,20 +156,48 @@ jobs:
       contents: read
       id-token: write
     steps:
-      - name: Get the wheel from the release
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: packages-*
+          merge-multiple: true
+          path: dist
+      - name: Check that all packages are here, and no others
+        env:
+          VERSION: ${{ needs.version.outputs.version }}
+        run: |
+          sha256sum dist/*
+          for platform in macosx_15_0_arm64 macosx_15_0_x86_64 manylinux_2_34_aarch64 manylinux_2_34_x86_64 win_amd64; do
+            echo "dist/bpypdf-$VERSION-py3-none-$platform.whl"
+          done | diff - <(printf '%s\n' dist/* | LC_ALL=C sort)
+      - name: Send them
+        run: |
+          sh tools/setup.sh build/setup
+          build/setup/uv publish --trusted-publishing always dist/*.whl
+
+  github:
+    name: Add to the releases page
+    needs: [version, pypi]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: packages-*
+          merge-multiple: true
+          path: dist
+      - name: Add the version, its notes and the packages
         env:
           GH_TOKEN: ${{ github.token }}
-          REPO: ${{ github.repository }}
-          TAG: ${{ github.event.release.tag_name }}
+          VERSION: ${{ needs.version.outputs.version }}
         run: |
-          gh release download "$TAG" --repo "$REPO" --pattern '*.whl' --dir dist
-          ls -l dist && sha256sum dist/*
-          # Exactly one wheel, and of this version.
-          [ "$(ls dist | wc -l)" = 1 ]
-          [ -f "$(echo dist/bpypdf-"${TAG#v}"-py3-none-*.whl)" ]
-      - name: Send it to PyPI
-        run: |
-          python3 -m venv uv
-          echo 'uv==0.11.32 --hash=sha256:3da76cd4e2697de30928b8a8524bd39183ac1e08cb7e72833807c022b7cba6c4' > uv.txt
-          uv/bin/pip install --quiet --only-binary :all: --require-hashes -r uv.txt
-          uv/bin/uv publish --trusted-publishing always dist/*.whl
+          python3 tools/notes.py "$VERSION" > notes.md
+          gh release create "v$VERSION" dist/*.whl --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
+            --title "bpypdf $VERSION" --notes-file notes.md

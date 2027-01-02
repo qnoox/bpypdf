@@ -18,7 +18,7 @@ from conftest import CORPUS
 from samples import shown
 
 pypdf = pytest.importorskip("pypdf")
-FILES = sorted(str(p.relative_to(CORPUS)) for p in CORPUS.rglob("*.pdf"))
+FILES = sorted(p.relative_to(CORPUS).as_posix() for p in CORPUS.rglob("*.pdf"))
 PASSWORDS = {
     "crazyones-encrypted-256.pdf": "password", "encrypted-file.pdf": "test", "libreoffice-writer-password.pdf": "openpassword",
     "encryption/r6-both-passwords.pdf": "foo", "encryption/r6-cleartext-metadata.pdf": "foo", "encryption/rc4-len48.pdf": "pw",

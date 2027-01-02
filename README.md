@@ -21,7 +21,7 @@
   it if it tries.
 
 > [!WARNING]
-> This is version 0.1, and Blood itself is pre-alpha. Read [Security](#security) before you rely on it.
+> This is version 0.2, and Blood itself is pre-alpha. Read [Security](#security) before you rely on it.
 
 ## Install
 
@@ -29,8 +29,11 @@
 pip install bpypdf
 ```
 
-There is a ready-built package for 64-bit Intel and AMD Linux with glibc 2.34 or newer, which Ubuntu 22.04, Debian 12 and RHEL 9 have, and
-Python 3.10 or newer. It needs nothing else.
+It needs Python 3.10 or newer, and nothing else. There are ready-built packages for
+
+- **Linux** on Intel, AMD and ARM, with glibc 2.34 or newer, which Ubuntu 22.04, Debian 12 and RHEL 9 have,
+- **macOS** 15 or newer, on Apple silicon and Intel,
+- **Windows** 10 or 11, 64-bit.
 
 <details>
 <summary><b>Build it yourself</b>, for the newest code or another system</summary>
@@ -46,8 +49,7 @@ sh install.sh --version 0.0.30
 pip install git+https://github.com/qnoox/bpypdf
 ```
 
-Blood also targets macOS, Windows and Linux on ARM, but nobody has tried bpypdf there. If you do, please
-[open an issue](https://github.com/qnoox/bpypdf/issues) and say how it went.
+Blood runs on Linux and on Macs with Apple silicon. Its support for Windows is experimental, and needs LLVM and Visual Studio's C++ tools.
 
 </details>
 
@@ -314,8 +316,9 @@ python tools/fuzz.py 60                         # a minute of damaged files
 ruff check . && ruff format --check . && mypy
 ```
 
-After changing Blood code, run `python tools/build.py`. [docs/PRD.md](https://github.com/qnoox/bpypdf/blob/main/docs/PRD.md) has the requirements, the design decisions and the
-test plan.
+After changing Blood code, run `python tools/build.py`. [CHANGELOG.md](https://github.com/qnoox/bpypdf/blob/main/CHANGELOG.md) says what
+is new, [docs/RELEASE.md](https://github.com/qnoox/bpypdf/blob/main/docs/RELEASE.md) how a release works, and
+[docs/PRD.md](https://github.com/qnoox/bpypdf/blob/main/docs/PRD.md) has the requirements, the design decisions and the test plan.
 
 Bug reports and pull requests are welcome. A PDF that shows the problem helps most, but everyone can see it: leave out anything private.
 
