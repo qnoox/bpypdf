@@ -223,16 +223,16 @@ password to be asked for it: what you type in a command can end up in your shell
 <!-- bench -->
 | Task | pypdf | bpypdf | Faster by |
 |---|--:|--:|--:|
-| Open 53 files and count pages | 159.8 ms | 36.5 ms | **4x** |
-| Text of 53 files | 5,607.4 ms | 121.0 ms | **46x** |
-| Text of a 19-page manual | 360.1 ms | 5.8 ms | **62x** |
-| Text of the manual, in parallel | 363.5 ms | 3.4 ms | **106x** |
-| Merge 10 documents and save | 93.7 ms | 5.3 ms | **18x** |
-| Stamp 19 pages and save | 166.6 ms | 4.9 ms | **34x** |
-| Encrypt with AES-256 and reopen | 92.3 ms | 27.5 ms | **3x** |
+| Open 53 files and count pages | 85.0 ms | 19.7 ms | **4x** |
+| Text of 53 files | 2,867.0 ms | 63.9 ms | **45x** |
+| Text of a 19-page manual | 182.4 ms | 2.9 ms | **63x** |
+| Text of the manual, in parallel | 181.9 ms | 1.6 ms | **111x** |
+| Merge 10 documents and save | 50.4 ms | 2.3 ms | **22x** |
+| Stamp 19 pages and save | 86.5 ms | 2.4 ms | **37x** |
+| Encrypt with AES-256 and reopen | 50.6 ms | 11.9 ms | **4x** |
 <!-- /bench -->
 
-Measured on an Intel Xeon at 2.8 GHz with 4 cores, Python 3.13 and pypdf 7.4.2, on pypdf's own sample files. Lower is better
+Measured on an Intel Xeon at 2.3 GHz with 4 cores, Python 3.13 and pypdf 7.4.2, on pypdf's own sample files. Lower is better
 in the two middle columns. Run it yourself:
 
 ```sh

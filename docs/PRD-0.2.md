@@ -1,6 +1,6 @@
 # bpypdf 0.2: requirements
 
-**Status:** decided, being built as 0.2.0 · **Builds on:** [PRD.md](PRD.md) · **Issues:** #2 to #12
+**Status:** built, for version 0.2.0 · **Builds on:** [PRD.md](PRD.md) · **Issues:** #2 to #12
 
 ## 1. Goal
 
