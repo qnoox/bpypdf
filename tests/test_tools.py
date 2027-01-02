@@ -65,6 +65,12 @@ def test_platform_tag_of_this_library():
     assert build.platform_tag(library.read_bytes()).startswith(start)
 
 
+def test_the_package_has_what_it_needs_and_no_more():
+    folder = Path(bpypdf.__file__).parent
+    rest = {p.name for p in folder.iterdir() if p.suffix != ".py" and p.name != "__pycache__"}
+    assert rest == {"py.typed", "libbpypdf" + {"win32": ".dll", "darwin": ".dylib"}.get(sys.platform, ".so")}
+
+
 def test_notes():
     assert notes.notes(bpypdf.__version__), "CHANGELOG.md describes the version that the next release gets"
     with pytest.raises(SystemExit, match="says nothing"):

@@ -50,8 +50,11 @@ def build(portable: bool = False) -> Path:
     if not blood:
         raise SystemExit("Blood 0.0.30 is needed to build bpypdf: https://github.com/anomalyco/blood")
     out = ROOT / "python" / "bpypdf" / f"libbpypdf.{SUFFIX}"
-    # Built next to the target and moved over it, so a running process keeps its open library.
-    temporary = out.with_name(f"new-{os.getpid()}.{SUFFIX}")
+    # Built in a folder of its own, because Windows linkers leave more files there. Then it is moved over
+    # the old one, so a running process keeps its open library.
+    folder = ROOT / "build" / f"library-{os.getpid()}"
+    folder.mkdir(parents=True, exist_ok=True)
+    temporary = folder / out.name
     env = dict(os.environ, **({"BLOOD_CPU": "generic"} if portable else {}))
     # Gets what package.lock names, and checks its digest. It does nothing when that is already here.
     if subprocess.run([blood, "pkg", "fetch"], cwd=ROOT, stdout=subprocess.DEVNULL, check=False).returncode:
@@ -62,6 +65,7 @@ def build(portable: bool = False) -> Path:
     if subprocess.run(command, cwd=ROOT, env=env, check=False).returncode:
         raise SystemExit("the Blood build failed")
     temporary.replace(out)
+    shutil.rmtree(folder)
     return out
 
 

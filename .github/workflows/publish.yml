@@ -68,6 +68,7 @@ jobs:
     permissions:
       contents: read
     strategy:
+      fail-fast: false
       matrix:
         include:
           - { system: Linux, runner: ubuntu-24.04, targets: linux-x64 linux-arm64 }

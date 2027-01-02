@@ -26,10 +26,13 @@ case "$(uname -s) $(uname -m)" in
   *) echo "setup.sh: nothing for this system" >&2; exit 1 ;;
 esac
 
+# macOS has shasum, Git for Windows has sha256sum, and Linux has both.
+if command -v sha256sum > /dev/null; then check="sha256sum -c -"; else check="shasum -a 256 -c -"; fi
+
 # get URL DIGEST puts a file into the folder, or stops.
 get() {
   curl -fsSL --retry 3 --proto '=https' -o "$folder/${1##*/}" "$1"
-  echo "$2  $folder/${1##*/}" | shasum -a 256 -c - > /dev/null || { echo "setup.sh: $1 is not what was expected" >&2; exit 1; }
+  echo "$2  $folder/${1##*/}" | $check > /dev/null || { echo "setup.sh: $1 is not what was expected" >&2; exit 1; }
 }
 
 file="uv-${uv% *}"

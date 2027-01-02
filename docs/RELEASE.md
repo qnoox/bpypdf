@@ -28,5 +28,7 @@ There is no token. PyPI trusts this workflow file in this repository, in this en
 ```sh
 lock="uv pip compile - --universal --python-version 3.10 --generate-hashes --no-annotate --no-header"
 echo "hatchling>=1.25" | $lock -o tools/lock/build.txt
-printf '%s\n' pytest pytest-xdist pypdf==7.4.2 cryptography pillow pypdfium2 markdown-it-py pdfplumber | $lock -o tools/lock/test.txt
+printf '%s\n' pytest pytest-xdist pypdf==7.4.2 'cryptography<49' pillow pypdfium2 markdown-it-py pdfplumber | $lock -o tools/lock/test.txt
 ```
+
+`cryptography`, which only the tests use, stays below 49: newer versions have no package for Macs with Intel.
