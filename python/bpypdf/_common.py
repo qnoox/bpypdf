@@ -7,12 +7,15 @@ from collections.abc import Iterable
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import IO, Any
+from typing import IO, TYPE_CHECKING, Any
 
 from ._engine import Document, numbers
 from ._page import PageList, PageObject, SearchResult, _search
 from .constants import UserAccessPermissions
-from .generic import Destination, DictionaryObject, IndirectObject, StreamObject, _load
+from .generic import ArrayObject, Destination, DictionaryObject, IndirectObject, StreamObject, _load, to_pdf
+
+if TYPE_CHECKING:
+    from .xmp import XmpInformation
 
 StrByteType = str | Path | IO[bytes] | bytes | bytearray | memoryview
 
@@ -210,6 +213,8 @@ class PdfDocument:
 
     @property
     def metadata(self) -> DocumentInformation | None:
+        # The trailer of a locked document can be read, but what it says is that there is nothing.
+        self._page_numbers()
         info = self.trailer.get("/Info")
         return DocumentInformation(info.items()) if isinstance(info, DictionaryObject) else None
 
@@ -218,6 +223,16 @@ class PdfDocument:
         """The XMP packet as stored: XML, not parsed."""
         stream = self.root_object.get("/Metadata")
         return stream.get_data() if isinstance(stream, StreamObject) else None
+
+    @property
+    def xmp_metadata(self) -> XmpInformation | None:
+        """The XMP metadata, parsed."""
+        stream = self.root_object.get("/Metadata")
+        if not isinstance(stream, StreamObject):
+            return None
+        from .xmp import XmpInformation
+
+        return XmpInformation(stream)
 
     @property
     def page_layout(self) -> str | None:
@@ -265,6 +280,24 @@ class PdfDocument:
     def get_destination_page_number(self, destination: Destination) -> int | None:
         return destination.page_number
 
+    @property
+    def open_destination(self) -> Destination | str | None:
+        """Where viewers open the document: a destination, or the name of one."""
+        target = self.root_object.get("/OpenAction")
+        if not isinstance(target, ArrayObject) or len(target) < 2:
+            return target if isinstance(target, str) else None
+        ref = target.raw_get(0)
+        pages = self._page_numbers()
+        known = isinstance(ref, IndirectObject) and ref.idnum in pages
+        number = pages.index(ref.idnum) if known else None
+        return Destination("OpenAction", ref if known else None, number, str(target[1]), list(target)[2:])
+
+    @property
+    def threads(self) -> ArrayObject | None:
+        """The article threads, which lead a reader through columns."""
+        value = self.root_object.get("/Threads")
+        return value if isinstance(value, ArrayObject) else None
+
     # ---- Attachments
 
     @property
@@ -295,6 +328,70 @@ class PdfDocument:
                 short = name if full_qualified_name else name.rpartition(".")[2]
                 out[name if short in out else short] = field.value
         return out
+
+    @property
+    def xfa(self) -> dict[str, bytes] | None:
+        """The parts of an XFA form by name, or `None` when there is no form."""
+        form = self.root_object.get("/AcroForm")
+        if not isinstance(form, DictionaryObject):
+            return None
+        parts = form.get("/XFA")
+        if not isinstance(parts, ArrayObject):
+            return {}
+        pairs = zip(parts[::2], parts[1::2])
+        return {str(name): part.get_data() for name, part in pairs if isinstance(part, StreamObject)}
+
+    def get_pages_showing_field(self, field: Field | DictionaryObject | IndirectObject) -> list[PageObject]:
+        """The pages a form field is on."""
+        ref = getattr(field, "indirect_reference", None)
+        if not isinstance(ref, IndirectObject):
+            raise ValueError("not a form field of this document")
+        node = ref.get_object()
+        above, steps = node, 0
+        while isinstance(above, DictionaryObject) and "/FT" not in above and steps < 64:
+            above, steps = above.get("/Parent"), steps + 1
+        if not isinstance(above, DictionaryObject) or "/FT" not in above:
+            raise ValueError("not a form field of this document")
+        boxes = {ref.idnum} if node.get("/Subtype") == "/Widget" else set()
+        kids = node.get("/Kids") if not boxes else None
+        for kid in kids._raw_values() if isinstance(kids, ArrayObject) else []:
+            box = kid.get_object() if isinstance(kid, IndirectObject) else None
+            if isinstance(box, DictionaryObject) and "/T" not in box:
+                boxes.add(kid.idnum)
+        shown = []
+        for page in self.pages:
+            notes = page.annotations
+            on = notes._raw_values() if notes is not None else []
+            shown += [page for a in on if isinstance(a, IndirectObject) and a.idnum in boxes]
+        return shown
+
+    def _form_fields(self) -> DictionaryObject | None:
+        form = self.root_object.get("/AcroForm")
+        return form if isinstance(form, DictionaryObject) and isinstance(form.get("/Fields"), ArrayObject) else None
+
+    def add_form_topname(self, name: str) -> DictionaryObject | None:
+        """Puts all form fields under a new one, so `a` becomes `name.a`. `None` when there is no form."""
+        form = self._form_fields()
+        if form is None:
+            return None
+        kids = form["/Fields"]._raw_values()
+        num = int(self._doc.call("add", to_pdf(DictionaryObject({"/T": name, "/Kids": ArrayObject(kids)}), self._doc)))
+        top = IndirectObject(num, 0, self._doc)
+        for kid in kids:
+            field = kid.get_object() if isinstance(kid, IndirectObject) else None
+            if isinstance(field, DictionaryObject):
+                field["/Parent"] = top
+        form["/Fields"] = ArrayObject([top])
+        return top.get_object()  # type: ignore[no-any-return]
+
+    def rename_form_topname(self, name: str) -> DictionaryObject | None:
+        """Renames the first field at the top, such as the one `add_form_topname` made."""
+        form = self._form_fields()
+        top = form["/Fields"][0] if form is not None and len(form["/Fields"]) else None
+        if not isinstance(top, DictionaryObject):
+            return None
+        top["/T"] = name
+        return top
 
     # ---- Safety
 

@@ -553,7 +553,15 @@ priv fn Doc.read_handler(mut d: Doc) -> Handler fails { Error } {
                 let off = Option<u64>.None
                 for w in d.waiting { if w.num == want { if w.place is .At(p) { off = .Some(p) }; break } }
                 let got = d.read_object(off ?? return bad("the /Encrypt dictionary is missing")?)?
-                match move got.obj { .Dict(x) => x, _ => return bad("the /Encrypt dictionary is missing")? }
+                let .Dict(x) = move got.obj else { return bad("the /Encrypt dictionary is missing")? }
+                // The one object of a locked document that can be read. Unlocking loads them all.
+                let at = want.to_u64()
+                d.index = Vec.filled(at + 1, 0u32)
+                d.index[at] = 1
+                d.nums = [want]
+                d.gens = [0]
+                d.objs = [Obj.Dict(x.clone())]
+                x
             }
             _ => return bad("the /Encrypt dictionary is missing")?
         }

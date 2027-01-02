@@ -17,7 +17,7 @@ priv fn hello() -> Vec<u8> { file("BT /F1 12 Tf 72 700 Td (Hello big world) Tj E
 
 priv fn first_text(d: Doc) -> str fails { Error } {
     let cache = FontCache.new()
-    d.text(d.page(0)?, mut cache, false)?
+    d.text(d.page(0)?, mut cache, TextOptions.new(false))?
 }
 
 test "a file without an index is repaired" {
@@ -128,7 +128,7 @@ test "damaged files never trap" (seed: u64) {
     }
     if (try Doc.open(move b, b"")) is .Ok(d) {
         let cache = FontCache.new()
-        for p in d.pages { let _ = try d.text(p, mut cache, true) }
+        for p in d.pages { let _ = try d.text(p, mut cache, TextOptions.new(true)) }
         let _ = try d.audit()
     }
 }

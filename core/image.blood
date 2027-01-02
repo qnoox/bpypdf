@@ -61,7 +61,7 @@ priv fn Doc.inline_images(d: Doc, src: [u8]) -> Vec<Stream> fails { Error } {
                 if !std.bytes.eq(src[start..end], b"BI") { continue }
                 let from = p
                 let stop = skip_inline_image(src, p)
-                if out.len() < 10_000 { out.push(read_inline(src[from..stop])?) }
+                if out.len() < 10_000 { out.push(read_inline(src[from..stop], true)?) }
                 p = stop
             }
             _ => {}
@@ -70,17 +70,18 @@ priv fn Doc.inline_images(d: Doc, src: [u8]) -> Vec<Stream> fails { Error } {
     out
 }
 
-priv fn read_inline(b: [u8]) -> Stream fails { Error } {
+/// An inline image, from after `BI` to `EI`. With `full`, short names are written out.
+priv fn read_inline(b: [u8], full: bool) -> Stream fails { Error } {
     let x = Dict.new()
     let p: u64 = 0
     while true {
         let key = match move next_token(b, mut p, 0, false)? { .Value(.Name(n)) => n, _ => break }
-        for s in SHORT { if s.0 == key { key = s.1.clone() } }
+        if full { for s in SHORT { if s.0 == key { key = s.1.clone() } } }
         if move next_token(b, mut p, 0, false)? is .Value(v) { x.set(key, move v) } else { break }
     }
-    if x.get("ColorSpace") is .Some(v) && v is .Name(n) {
-        let full = match n { "G" => "DeviceGray", "RGB" => "DeviceRGB", "CMYK" => "DeviceCMYK", "I" => "Indexed", _ => n.clone() }
-        x.set("ColorSpace", .Name(full))
+    if full && x.get("ColorSpace") is .Some(v) && v is .Name(n) {
+        let long = match n { "G" => "DeviceGray", "RGB" => "DeviceRGB", "CMYK" => "DeviceCMYK", "I" => "Indexed", _ => n.clone() }
+        x.set("ColorSpace", .Name(long))
     }
     // One white space byte after ID; `EI` and the white space before it at the end.
     let from = std.num.min(p + 1, b.len())
@@ -332,7 +333,7 @@ priv fn png(w: u64, h: u64, bits: u8, color: u8, indexed: bool, palette: [u8], r
 }
 
 /// Fax data in a TIFF file, which image programs can decode.
-priv fn Doc.fax_tiff(d: Doc, x: Dict, data: [u8]) -> Vec<u8> {
+pub fn Doc.fax_tiff(d: Doc, x: Dict, data: [u8]) -> Vec<u8> {
     let all = d.get(x, "DecodeParms")
     let parms = match all { .Array(xs) => if xs.is_empty() { Dict.new() } else if as_dict(d.resolve(xs[xs.len() - 1])) is .Some(p) { p.to_owned() } else { Dict.new() }, _ => if as_dict(all) is .Some(p) { p.to_owned() } else { Dict.new() } }
     let k = d.get_int(parms, "K") ?? 0

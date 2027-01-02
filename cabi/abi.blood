@@ -9,7 +9,7 @@
 namespace bpypdf.cabi
 
 /// Changes whenever an export changes shape. The Python side refuses any other value.
-priv const ABI_VERSION: u32 = 1
+priv const ABI_VERSION: u32 = 2
 
 priv const BAD_HANDLE: i64 = -1
 
@@ -145,7 +145,7 @@ pub fn c_dedupe(h: u64) -> i64 { with(h) { mut s => try { bytes_of("${s.doc.dedu
 /// JSON for the value at a path; see [`bpypdf.Doc.value_json`]. Bit 0 of `flags` follows a final reference.
 @export("bpdf_get")
 pub fn c_get(h: u64, num: u32, path: [u8], flags: u32) -> i64 {
-    with(h) { mut s => try { s.doc.need_open()?; bytes_of(s.doc.value_json(num, text(path), (flags & 1) != 0)?) } }
+    with(h) { mut s => try { bytes_of(s.doc.value_json(num, text(path), (flags & 1) != 0)?) } }
 }
 
 @export("bpdf_set")
@@ -155,6 +155,14 @@ pub fn c_set(h: u64, num: u32, path: [u8], value: [u8]) -> i64 {
 
 @export("bpdf_remove")
 pub fn c_remove(h: u64, num: u32, path: [u8]) -> i64 { with(h) { mut s => try { s.doc.set_value(num, text(path), .None)?; [] } } }
+
+/// Puts object `from` in the place of object `to`.
+@export("bpdf_move")
+pub fn c_move(h: u64, from: u32, to: u32) -> i64 { with(h) { mut s => try { s.doc.move_object(from, to)?; [] } } }
+
+/// Sets the version the file claims, such as `1.7`. Saving raises it when a feature needs more.
+@export("bpdf_set_version")
+pub fn c_set_version(h: u64, version: [u8]) -> i64 { with(h) { mut s => try { s.doc.set_version(text(version))?; [] } } }
 
 /// Adds an object from PDF syntax and returns its number.
 @export("bpdf_add")
@@ -236,18 +244,45 @@ pub fn c_set_content(h: u64, num: u32, data: [u8]) -> i64 {
 
 // ---- Text ------------------------------------------------------------------------------------
 
-/// The text of a page. Mode 0 is plain, 1 keeps the layout.
-@export("bpdf_text")
-pub fn c_text(h: u64, num: u32, mode: u32) -> i64 {
-    with(h) { mut s => try { s.doc.need_open()?; bytes_of(s.doc.text(num, mut s.fonts, mode == 1)?) } }
+/// Bits 0 to 3 of `flags`: layout mode, no empty lines, upright text only, and operators for `bpdf_visit`.
+/// Bits 4 to 7: the directions to read. `sizes`: width of a space (negative for the font's own),
+/// column scale and line height.
+priv fn options(flags: u32, sizes: [f64]) -> bpypdf.TextOptions fails { bpypdf.Error } {
+    let o = bpypdf.TextOptions.new((flags & 1) != 0)
+    o.blank = (flags & 2) == 0
+    o.level = (flags & 4) != 0
+    o.sides = flags >> 4 & bpypdf.ALL_SIDES
+    if sizes.len() != 3 { fail .Argument("three sizes are needed") }
+    for v in sizes { if v.is_nan() || v > 1.0e6 || v < -1.0e6 { fail .Argument("a size is out of range") } }
+    if sizes[1] <= 0.0 || sizes[2] <= 0.0 { fail .Argument("layout weights must be above zero") }
+    o.space = sizes[0]
+    o.scale = sizes[1]
+    o.height = sizes[2]
+    o
 }
 
-/// The text of many pages as a JSON list, extracted in parallel.
+/// The text of a page or form XObject.
+@export("bpdf_text")
+pub fn c_text(h: u64, num: u32, flags: u32, sizes: [f64]) -> i64 {
+    with(h) { mut s => try { s.doc.need_open()?; bytes_of(s.doc.text(num, mut s.fonts, options(flags, sizes)?)?) } }
+}
+
+/// The text in pieces, with what was drawn; see [`bpypdf.Doc.visit`].
+@export("bpdf_visit")
+pub fn c_visit(h: u64, num: u32, flags: u32, sizes: [f64]) -> i64 {
+    with(h) { mut s => try { s.doc.need_open()?; s.doc.visit(num, mut s.fonts, options(flags, sizes)?, (flags & 8) != 0)? } }
+}
+
+/// The operators in `data`, a content stream, as JSON.
+@export("bpdf_operations")
+pub fn c_operations(h: u64, data: [u8]) -> i64 { with(h) { mut s => try { bpypdf.operations_json(data)? } } }
+
+/// The text of many pages as a JSON list, extracted in parallel. Mode 0 is plain, 1 keeps the layout.
 @export("bpdf_texts")
 pub fn c_texts(h: u64, list: [u32], mode: u32) -> i64 {
     // Not through `with`: a thread pool cannot be set up inside a closure.
     let .Some(s) = std.hot.try_box_take<Session>(h) else { return BAD_HANDLE }
-    let r = provide { std.tasks.PoolTasks } { try { bytes_of(std.json.encode(s.doc.texts(list, mode == 1)?)) } }
+    let r = provide { std.tasks.PoolTasks } { try { bytes_of(std.json.encode(s.doc.texts(list, bpypdf.TextOptions.new(mode == 1))?)) } }
     finish(h, move s, move r)
 }
 

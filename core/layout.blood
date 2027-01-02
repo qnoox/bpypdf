@@ -14,7 +14,8 @@ priv fn is_rtl(ch: u32) -> bool {
     ch >= 0x590 && ch < 0x900 && !(ch >= 0x660 && ch < 0x66a) || ch >= 0xfb1d && ch < 0xfe00 || ch >= 0xfe70 && ch < 0xff00
 }
 
-priv fn Glyph.gap(a: Glyph, b: Glyph) -> Gap {
+/// `space` is the width of a space in thousandths of the font size, or negative to go by the font.
+priv fn Glyph.gap(a: Glyph, b: Glyph, space: f64) -> Gap {
     let ux = a.ux.to_f64()
     let uy = a.uy.to_f64()
     if ux * b.ux.to_f64() + uy * b.uy.to_f64() < 0.9 { return .Line }
@@ -24,7 +25,7 @@ priv fn Glyph.gap(a: Glyph, b: Glyph) -> Gap {
     let across = dy * ux - dx * uy
     if across > size * 0.5 || across < 0.0 - size * 0.5 { return .Line }
     let along = dx * ux + dy * uy - a.pad.to_f64()
-    let limit = std.num.clamp(std.num.min(a.space, b.space).to_f64() * 0.5, size * 0.1, size * 0.2)
+    let limit = if space >= 0.0 { space * 0.000475 * size } else { std.num.clamp(std.num.min(a.space, b.space).to_f64() * 0.5, size * 0.1, size * 0.2) }
     if along > limit { return .Space }
     if along < 0.0 - size * 0.5 {
         // Right-to-left text that is drawn in reading order moves backwards.
@@ -39,7 +40,7 @@ priv fn Glyph.gap(a: Glyph, b: Glyph) -> Gap {
 }
 
 /// Marks where words and lines begin, and drops text drawn twice to look bold.
-priv fn PageText.gaps(t: PageText) -> Vec<Gap> {
+priv fn PageText.gaps(t: PageText, space: f64) -> Vec<Gap> {
     let out: Vec<Gap> = Vec.with_capacity(t.glyphs.len())
     let last: u64 = 0
     let have = false
@@ -48,7 +49,7 @@ priv fn PageText.gaps(t: PageText) -> Vec<Gap> {
         let g = t.glyphs[i]
         if !have { have = true; last = i; out.push(.None); continue }
         let a = t.glyphs[last]
-        let k = a.gap(g)
+        let k = a.gap(g, space)
         if twin is .Some(j) {
             if j + 1 < i && t.glyphs[j + 1].is_twin(g) { twin = .Some(j + 1); out.push(.Drop); continue }
             twin = .None
@@ -96,7 +97,7 @@ pub fn PageText.fix_rtl(mut t: PageText) {
         let end = i + 1
         let j = i + 1
         while j < n {
-            let k = t.glyphs[j - 1].gap(t.glyphs[j])
+            let k = t.glyphs[j - 1].gap(t.glyphs[j], -1.0)
             if k == Gap.Line { break }
             let a = t.glyphs[j - 1]
             let b = t.glyphs[j]
@@ -119,9 +120,10 @@ pub fn PageText.fix_rtl(mut t: PageText) {
     }
 }
 
-/// The page as plain text, in the order it is drawn.
-pub fn PageText.plain(t: PageText) -> str {
-    let gaps = t.gaps()
+/// The page as plain text, in the order it is drawn. `at` gets the place in the text where each
+/// run begins; the space or line break before a run belongs to the one before it.
+priv fn PageText.plain(t: PageText, gaps: Vec<Gap>, runs: [Run], mut at: Vec<u64>) -> str {
+    let next: u64 = 0
     let out = std.text.with_capacity(t.glyphs.len() + 16)
     // Written only once another character follows, so no line starts or ends with a space.
     let space = false
@@ -139,8 +141,10 @@ pub fn PageText.plain(t: PageText) -> str {
         if out != "" { if line { out.push("\n") } else if space { out.push(" ") } }
         line = false
         space = false
+        while next < runs.len() && runs[next].from <= i { at.push(out.len()); next += 1 }
         t.push_char(mut out, g.ch)
     }
+    while next < runs.len() { at.push(out.len()); next += 1 }
     out
 }
 
@@ -174,7 +178,7 @@ pub fn Glyph.box_of(g: Glyph) -> Rect {
 
 /// Words with their boxes, in drawing order.
 pub fn PageText.words(t: PageText) -> Vec<Word> {
-    let gaps = t.gaps()
+    let gaps = t.gaps(-1.0)
     let out: Vec<Word> = []
     let text = ""
     let area = Rect.new(0.0, 0.0, 0.0, 0.0)
@@ -208,7 +212,7 @@ priv const MAX_COLUMN: u64 = 400
 priv const MAX_BLANK: u64 = 20
 
 /// The page as text where columns keep their position.
-pub fn PageText.layout(t: PageText) -> str {
+pub fn PageText.layout(t: PageText, o: TextOptions) -> str {
     let words = t.words()
     if words.is_empty() { return "" }
     let left = words[0].x0
@@ -219,7 +223,7 @@ pub fn PageText.layout(t: PageText) -> str {
         if n > 0 && w.x1 > w.x0 { widths.push((w.x1 - w.x0) / n.to_f64()) }
     }
     widths.sort_by_key { v => (v * 1000.0).to_i64() }
-    let unit = if widths.is_empty() { 5.0 } else { std.num.max(widths[widths.len() / 2], 0.5) }
+    let unit = if widths.is_empty() { 5.0 } else { std.num.max(widths[widths.len() / 2] * 1.25 / o.scale, 0.1) }
     // Words into rows from top to bottom, by the bottom of their boxes.
     let order: Vec<u64> = [i for i in 0..words.len()]
     order.sort_by_key { i => 0 - (words[i].y0 * 1000.0).to_i64() }
@@ -239,7 +243,7 @@ pub fn PageText.layout(t: PageText) -> str {
         let y = words[rows[r][0]].y0
         let tall = std.num.max(words[rows[r][0]].size, 1.0)
         if r > 0 {
-            let skip = std.num.clamp((prev - y) / (tall * 1.25), 1.0, MAX_BLANK.to_f64())
+            let skip = if o.blank { std.num.clamp((prev - y) / (tall * 1.25 * o.height), 1.0, MAX_BLANK.to_f64()) } else { 1.0 }
             for _ in 0..(skip + 0.3).to_u64() { out.push("\n") }
         }
         prev = y
@@ -289,7 +293,7 @@ pub fn PageText.search(t: PageText, page: u64, query: str, exact: bool, mut out:
     while want.len() > 0 && want[want.len() - 1] == 32 { let _ = want.try_pop() }
     if want.is_empty() || want.len() > 4096 { return }
     // The page as folded characters, each with the glyph it came from.
-    let gaps = t.gaps()
+    let gaps = t.gaps(-1.0)
     let chars: Vec<u32> = Vec.with_capacity(t.glyphs.len())
     let from: Vec<u64> = Vec.with_capacity(t.glyphs.len())
     for i in 0..t.glyphs.len() {
@@ -332,12 +336,80 @@ priv fn Rect.list(r: Rect) -> Vec<f64> { [round3(r.x0), round3(r.y0), round3(r.x
 
 // ---- On documents ----------------------------------------------------------------------------
 
+/// How to read text. The names follow pypdf's options.
+@derive(Copy)
+pub struct TextOptions {
+    pub layout: bool
+    /// See `Reader.sides`.
+    pub sides: u32
+    /// Width of a space in thousandths of the font size, or negative to go by the font.
+    pub space: f64
+    /// Layout mode: keep empty lines, and leave out text that is not upright.
+    pub blank: bool, pub level: bool
+    /// Layout mode: how narrow a column and how tall a line is taken to be.
+    pub scale: f64, pub height: f64
+}
+
+pub fn TextOptions.new(layout: bool) -> TextOptions {
+    TextOptions { layout, sides: ALL_SIDES, space: -1.0, blank: true, level: false, scale: 1.25, height: 1.0 }
+}
+
 /// The text of page object `num`.
-pub fn Doc.text(d: Doc, num: u32, mut cache: FontCache, layout: bool) -> str fails { Error } {
-    let t = d.page_text(num, mut cache)?
-    if layout { return t.layout() }
+pub fn Doc.text(d: Doc, num: u32, mut cache: FontCache, o: TextOptions) -> str fails { Error } {
+    let log = Log.new(false, false)
+    let t = d.read_page(num, mut cache, o.sides, mut log)?
+    if o.layout {
+        if o.level { t.glyphs = [g for g in t.glyphs if g.ux > 0.999] }
+        return t.layout(o)
+    }
     t.fix_rtl()
-    t.plain()
+    let at: Vec<u64> = []
+    t.plain(t.gaps(o.space), [], mut at)
+}
+
+/// What visitor functions get to see, as JSON: the text, its runs, the operators and the matrices.
+/// A run is `[start, until, ctm, line, font object, font name, size]`; see `Log` for the rest.
+pub fn Doc.visit(d: Doc, num: u32, mut cache: FontCache, o: TextOptions, steps: bool) -> Vec<u8> fails { Error } {
+    let log = Log.new(true, steps)
+    let t = d.read_page(num, mut cache, o.sides, mut log)?
+    t.fix_rtl()
+    let gaps = t.gaps(o.space)
+    // A run that only might begin a line joins the one before it when it does not.
+    let runs: Vec<Run> = []
+    for r in log.runs {
+        let n = runs.len()
+        if n > 0 && !r.cut && !(r.from < gaps.len() && gaps[r.from] == Gap.Line) { runs[n - 1].until = r.until }
+        else { runs.push(r) }
+    }
+    let at: Vec<u64> = []
+    let text = t.plain(gaps, runs, mut at)
+    let home: Map<u32, u32> = Map.new()
+    for (num, i) in cache.map.entries() { home.insert(i, num) }
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"runs\":[")
+    let b: [u8] = text
+    for i in 0..runs.len() {
+        let r = runs[i]
+        let end = if i + 1 < runs.len() { at[i + 1] } else { b.len() }
+        out.push_str(if i > 0 { ",[" } else { "[" })
+        out.push_str(std.json.encode(std.text.from_utf8_lossy(b[(if i == 0 { 0 } else { at[i] })..end])))
+        let until = if r.until == NEVER { log.count } else { r.until }
+        out.push_str(",$until,")
+        out.push_str(std.json.encode(r.ctm.list()))
+        out.push_byte(',')
+        out.push_str(std.json.encode(r.line.list()))
+        out.push_str(",${home.lookup(r.font) ?? 0},")
+        out.push_str(std.json.encode(if r.font > 0 { cache.fonts[(r.font - 1).to_u64()].name.clone() } else { "" }))
+        out.push_byte(',')
+        out.push_str(std.json.encode(r.size))
+        out.push_byte(']')
+    }
+    out.push_str("],\"mats\":")
+    out.push_str(std.json.encode([m.list() for m in log.mats]))
+    out.push_str(",\"steps\":[")
+    out.push_bytes(log.entries.view_of())
+    out.push_str("]}")
+    out.view_of().to_vec()
 }
 
 @derive(std.Json)
@@ -363,7 +435,7 @@ pub fn Doc.search(d: Doc, query: str, from: u64, to: u64, limit: u64, exact: boo
 }
 
 /// The text of many pages, with the work spread over the available threads.
-pub fn Doc.texts(d: Doc, nums: [u32], layout: bool) -> Vec<str> needs { std.tasks.Tasks } fails { Error } {
+pub fn Doc.texts(d: Doc, nums: [u32], o: TextOptions) -> Vec<str> needs { std.tasks.Tasks } fails { Error } {
     d.need_open()?
     let width = std.tasks.Tasks.width()
     // Four parts per thread even out pages of different weight, while each part still shares its fonts.
@@ -371,7 +443,7 @@ pub fn Doc.texts(d: Doc, nums: [u32], layout: bool) -> Vec<str> needs { std.task
     let starts: Vec<u64> = []
     let at: u64 = 0
     while at < nums.len() { starts.push(at); at += size }
-    let parts = std.tasks.par_map<u64, Result<Vec<str>, Error>>(starts, { from: u64 => d.texts_of(nums[from..std.num.min(from + size, nums.len())], layout) })
+    let parts = std.tasks.par_map<u64, Result<Vec<str>, Error>>(starts, { from: u64 => d.texts_of(nums[from..std.num.min(from + size, nums.len())], o) })
     let out: Vec<str> = Vec.with_capacity(nums.len())
     for p in move parts {
         match move p {
@@ -382,11 +454,11 @@ pub fn Doc.texts(d: Doc, nums: [u32], layout: bool) -> Vec<str> needs { std.task
     out
 }
 
-priv fn Doc.texts_of(d: Doc, nums: [u32], layout: bool) -> Result<Vec<str>, Error> {
+priv fn Doc.texts_of(d: Doc, nums: [u32], o: TextOptions) -> Result<Vec<str>, Error> {
     try {
         let cache = FontCache.new()
         let out: Vec<str> = []
-        for n in nums { out.push(d.text(n, mut cache, layout)?) }
+        for n in nums { out.push(d.text(n, mut cache, o)?) }
         out
     }
 }

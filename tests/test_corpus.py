@@ -30,6 +30,10 @@ if not FILES:
     pytest.skip("no sample files; run tools/get_corpus.py", allow_module_level=True)
 
 
+def near(a, b):
+    return all(abs(x - y) <= 1e-3 * max(1, abs(x)) for x, y in zip(a, b))
+
+
 @pytest.fixture(autouse=True)
 def quiet():
     logging.disable(logging.CRITICAL)
@@ -168,3 +172,41 @@ def test_sanitizing_leaves_text_and_no_findings(name):
 
 def test_the_corpus_is_complete():
     assert len(FILES) == 76 and Path(CORPUS, "crazyones.pdf").exists()
+
+
+@EACH
+def test_visitors(name):
+    """The same commands in the same order with the same matrices, and the text in one piece."""
+    ours, theirs, _ = both(name)
+    for i in range(min(len(ours.pages), 8)):
+        runs = []
+        for page in (theirs.pages[i], ours.pages[i]):
+            steps, texts = [], []
+            try:
+                whole = page.extract_text(
+                    visitor_operand_before=lambda op, _, cm, tm: steps.append((op, [*cm, *tm])),  # noqa: B023
+                    visitor_text=lambda text, *_: texts.append(text),  # noqa: B023
+                )
+            except Exception:
+                if page is ours.pages[i]:
+                    raise
+                pytest.skip("pypdf cannot read this page")
+            runs.append(steps)
+        assert "".join(texts) == whole == ours.pages[i].extract_text()
+        if name == "example.pdf":
+            continue  # pypdf stops in the middle of a form there
+        assert [op for op, _ in runs[1]] == [op for op, _ in runs[0]]
+        # Inside reused parts pypdf starts again with new matrices, which says nothing about the page.
+        if not any(x.get("/Subtype") == "/Form" for x in ours.pages[i].get("/Resources", {}).get("/XObject", {}).values()):
+            assert all(near(x[1], y[1]) for x, y in zip(*runs))
+
+
+@EACH
+def test_xmp(name):
+    ours, theirs, _ = both(name)
+    if theirs.xmp_metadata is None:
+        assert ours.xmp_metadata is None
+        return
+    for key in dir(type(theirs.xmp_metadata)):
+        if key.startswith(("dc_", "pdf_", "pdfaid_", "xmp_", "xmpmm_", "custom_")):
+            assert getattr(ours.xmp_metadata, key) == getattr(theirs.xmp_metadata, key), key

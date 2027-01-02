@@ -13,6 +13,21 @@ class PasswordType(IntEnum):
     OWNER_PASSWORD = 2
 
 
+class AnnotationFlag(IntFlag):
+    """How viewers treat an annotation."""
+
+    INVISIBLE = 1
+    HIDDEN = 2
+    PRINT = 4
+    NO_ZOOM = 8
+    NO_ROTATE = 16
+    NO_VIEW = 32
+    READ_ONLY = 64
+    LOCKED = 128
+    TOGGLE_NO_VIEW = 256
+    LOCKED_CONTENTS = 512
+
+
 class UserAccessPermissions(IntFlag):
     """What readers may do without the owner password. Viewers are trusted to respect this."""
 

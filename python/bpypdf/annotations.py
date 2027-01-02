@@ -5,11 +5,27 @@ from __future__ import annotations
 from collections.abc import Iterable, Sequence
 from typing import Any
 
+from .constants import AnnotationFlag
 from .generic import ArrayObject, DictionaryObject, Fit, NameObject, RectangleObject, _num
 
-__all__ = ["Ellipse", "FreeText", "Highlight", "Line", "Link", "PolyLine", "Polygon", "Popup", "Rectangle", "Text"]
+__all__ = [
+    "NO_FLAGS",
+    "AnnotationDictionary",
+    "Ellipse",
+    "FreeText",
+    "Highlight",
+    "Line",
+    "Link",
+    "PolyLine",
+    "Polygon",
+    "Popup",
+    "Rectangle",
+    "Text",
+]
 
 Point = tuple[float, float]
+
+NO_FLAGS = AnnotationFlag(0)
 
 
 def _color(value: str | Sequence[float]) -> ArrayObject:
@@ -27,9 +43,25 @@ def _around(points: Iterable[Point]) -> RectangleObject:
     return RectangleObject((min(xs), min(ys), max(xs), max(ys)))
 
 
-class _Annotation(DictionaryObject):
+class AnnotationDictionary(DictionaryObject):
+    """An annotation of any kind: fill in `/Subtype`, `/Rect` and what belongs to it."""
+
+    def __init__(self) -> None:
+        super().__init__({"/Type": NameObject("/Annot")})
+
+    @property
+    def flags(self) -> AnnotationFlag:
+        return AnnotationFlag(self.get("/F", 0))
+
+    @flags.setter
+    def flags(self, value: int) -> None:
+        self["/F"] = int(value)
+
+
+class _Annotation(AnnotationDictionary):
     def __init__(self, subtype: str, rect: Iterable[float], title_bar: str | None = None, **entries: Any) -> None:
-        super().__init__({"/Type": NameObject("/Annot"), "/Subtype": NameObject(subtype)})
+        super().__init__()
+        self["/Subtype"] = NameObject(subtype)
         self["/Rect"] = ArrayObject(RectangleObject(rect)._data)
         #: Printed along with the page.
         self["/F"] = 4

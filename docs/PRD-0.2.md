@@ -33,8 +33,8 @@ bpypdf should be the package people reach for first when they work with PDFs in 
 
 ```python
 page.to_markdown()
-reader.to_markdown()                 # all pages
-reader.to_markdown(headers=False)    # without headers, footers and page numbers that repeat
+reader.to_markdown()  # all pages
+reader.to_markdown(headers=False)  # without headers, footers and page numbers that repeat
 ```
 ```sh
 bpypdf markdown report.pdf
@@ -56,8 +56,8 @@ Markdown, in the same number. A Markdown parser reads the result back, so nothin
 
 ```python
 writer = PdfWriter(clone_from="letter.pdf")
-writer.redact("Ada Lovelace")        # everywhere in the file
-writer.pages[0].redact([(72, 700, 200, 715)])   # areas of a page
+writer.redact("Ada Lovelace")  # everywhere in the file
+writer.pages[0].redact([(72, 700, 200, 715)])  # areas of a page
 ```
 
 A mistake here leaks secrets, so this has the strictest rules:
@@ -77,7 +77,7 @@ each kind of font. Then a fuzz run that redacts random words in the sample files
 
 ```python
 for table in page.find_tables():
-    table.rows       # list of lists of text
+    table.rows  # list of lists of text
     table.bbox
     table.to_markdown()
 ```

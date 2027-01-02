@@ -11,14 +11,17 @@ from typing import TYPE_CHECKING, Any, overload
 
 from . import errors
 from ._engine import Document, floats
+from ._visit import TextRequest, Visitor
 from .generic import (
     ArrayObject,
+    ContentStream,
     DictionaryObject,
     IndirectObject,
     NameObject,
     NumberObject,
     RectangleObject,
     StreamObject,
+    _load,
     to_pdf,
 )
 
@@ -40,6 +43,11 @@ class Transformation:
     def matrix(self) -> tuple[tuple[float, float, float], ...]:
         a, b, c, d, e, f = self.ctm
         return (a, b, 0.0), (c, d, 0.0), (e, f, 1.0)
+
+    @staticmethod
+    def compress(matrix: Sequence[Sequence[float]]) -> Matrix:
+        """The six numbers of a 3 by 3 `matrix`."""
+        return matrix[0][0], matrix[0][1], matrix[1][0], matrix[1][1], matrix[2][0], matrix[2][1]
 
     def transform(self, other: Transformation) -> Transformation:
         """This one first, then `other`."""
@@ -138,6 +146,39 @@ class ImageFile:
     def indirect_reference(self) -> IndirectObject | None:
         return IndirectObject(self._num, 0, self._page._doc) if self._num else None
 
+    def replace(self, new_image: Any, **options: Any) -> None:
+        """Puts a Pillow image in the place of this one, wherever the document uses it.
+
+        `options` go to Pillow's PDF writer, such as `quality=90` for photos. Pictures keep their
+        place and size on the page. An image in the page's own content cannot be replaced.
+        """
+        try:
+            from PIL import Image
+        except ImportError as e:
+            raise errors.DependencyError("ImageFile.replace needs Pillow: pip install pillow") from e
+        if not self._num:
+            raise TypeError("an inline image cannot be replaced")
+        if not isinstance(new_image, Image.Image):
+            raise TypeError("the new image is a Pillow image")
+        doc = self._page._document
+        out = io.BytesIO()
+        new_image.save(out, "PDF", **options)
+        made = Document.open(out.getvalue(), b"")
+        try:
+            num = made.json("images", made.json("pages")[0])[0]["num"]
+            new = int(doc.call_with("import", made, (), (num,)))
+        finally:
+            made.close()
+        old, fresh = _load(doc, self._num, ""), _load(doc, new, "")
+        for key in ("/OC", "/StructParent"):
+            # Whether the picture shows, and what it means to a screen reader.
+            if key in old:
+                fresh[key] = old.raw_get(key)
+        doc.call("move", new, self._num)
+        self._file = None
+        info = next(i for i in self._page._document.json("images", self._page._num) if i["num"] == self._num)
+        self.width, self.height, self.filter = info["width"], info["height"], info["filter"]
+
     @property
     def image(self) -> Any:
         """The image as a Pillow object. Needs Pillow; everything else here does not."""
@@ -227,17 +268,50 @@ class PageObject(DictionaryObject):
 
     # ---- Text
 
-    def extract_text(self, *_: Any, extraction_mode: str = "plain", **options: Any) -> str:
+    def extract_text(
+        self,
+        *args: Any,
+        orientations: int | Iterable[int] = (0, 90, 180, 270),
+        space_width: float | None = None,
+        visitor_operand_before: Visitor | None = None,
+        visitor_operand_after: Visitor | None = None,
+        visitor_text: Visitor | None = None,
+        extraction_mode: str = "plain",
+        **options: Any,
+    ) -> str:
         """The text of the page.
 
-        `extraction_mode="layout"` keeps columns where they are, using spaces. pypdf's visitor
-        functions are not supported: `extract_words` gives positions directly.
+        `orientations` picks text by its direction, in degrees. `space_width` is the width of a space
+        in thousandths of the font size, for files whose fonts state it wrongly.
+
+        `visitor_text(text, cm, tm, font, size)` sees each piece of text as it is found.
+        `visitor_operand_before` and `visitor_operand_after(operator, operands, cm, tm)` see every
+        drawing command. `cm` always maps to the page, inside reused parts too. `extract_words` is
+        faster and simpler when you only need positions.
+
+        `extraction_mode="layout"` keeps columns where they are, using spaces. Its options are
+        `layout_mode_space_vertically`, `layout_mode_scale_weight`, `layout_mode_strip_rotated` and
+        `layout_mode_font_height_weight`. Rotated text stays unless `layout_mode_strip_rotated` is true.
         """
-        if extraction_mode not in ("plain", "layout"):
-            raise ValueError("extraction_mode is 'plain' or 'layout'")
-        if any(k.startswith("visitor") and v is not None for k, v in options.items()):
-            raise NotImplementedError("visitor functions are not supported; use page.extract_words()")
-        return self._document.call("text", self._num, int(extraction_mode == "layout")).decode()
+        ask = TextRequest(
+            args, orientations, space_width, extraction_mode, visitor_operand_before, visitor_operand_after, visitor_text, options
+        )
+        return ask.run(self._document, self._num, self)
+
+    def extract_xform_text(
+        self,
+        xform: StreamObject,
+        orientations: int | Iterable[int] = (0, 90, 180, 270),
+        space_width: float | None = None,
+        visitor_operand_before: Visitor | None = None,
+        visitor_operand_after: Visitor | None = None,
+        visitor_text: Visitor | None = None,
+    ) -> str:
+        """The text of one form XObject of this document."""
+        if xform._doc is not self._doc or xform._path or xform.get("/Subtype") != "/Form":
+            raise ValueError("not a form XObject of this document")
+        ask = TextRequest((), orientations, space_width, "plain", visitor_operand_before, visitor_operand_after, visitor_text, {})
+        return ask.run(self._document, xform._num, self)
 
     def extract_words(self) -> list[Word]:
         """Every word with its box, size and font, in drawing order."""
@@ -336,9 +410,16 @@ class PageObject(DictionaryObject):
 
     # ---- Content
 
-    def get_contents(self) -> StreamObject | None:
-        """The page's content streams, decoded and joined. Changing the result does not change the page."""
-        return StreamObject(data=self.content) if "/Contents" in self else None
+    def get_contents(self) -> ContentStream | None:
+        """The page's content streams, decoded and joined. Give it to `replace_contents` after changing it."""
+        return ContentStream(self.content) if "/Contents" in self else None
+
+    def replace_contents(self, content: StreamObject | Iterable[Any] | None) -> None:
+        """Replaces what the page draws; `None` empties it."""
+        if content is None:
+            self.pop("/Contents", None)
+        else:
+            self.content = (content if isinstance(content, ContentStream) else ContentStream(content)).get_data()
 
     @property
     def content(self) -> bytes:
@@ -401,6 +482,28 @@ class PageObject(DictionaryObject):
             a = notes[i]  # type: ignore[index]
             if kinds is None or (isinstance(a, DictionaryObject) and a.get("/Subtype") in kinds):
                 del notes[i]  # type: ignore[union-attr]
+
+    def add_action(self, trigger: str, action: DictionaryObject) -> None:
+        """Does something when the page is opened or closed, after what it does already. See `actions`."""
+        key = {"open": "/O", "close": "/C"}[trigger]
+        if not isinstance(self.get("/AA"), DictionaryObject):
+            self["/AA"] = DictionaryObject()
+        place, seen = self["/AA"], 0
+        while isinstance(place.get(key), DictionaryObject) and seen < 1000:
+            place, key, seen = place[key], "/Next", seen + 1
+            following = place.get("/Next")
+            if isinstance(following, ArrayObject):
+                following.append(action)
+                return
+        place[key] = action
+
+    def delete_action(self, trigger: str) -> None:
+        """Removes what happens when the page is opened or closed."""
+        actions = self.get("/AA")
+        if isinstance(actions, DictionaryObject):
+            actions.pop({"open": "/O", "close": "/C"}[trigger], None)
+            if not len(actions):
+                del self["/AA"]
 
     def flatten(self) -> int:
         """Draws annotations into the page and removes them, links aside. Returns how many."""

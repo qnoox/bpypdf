@@ -14,7 +14,7 @@ from typing import Any
 
 from . import errors
 
-ABI_VERSION = 1
+ABI_VERSION = 2
 
 _BUF = (C.c_char_p, C.c_size_t)
 _F64 = (C.POINTER(C.c_double), C.c_size_t)
@@ -33,6 +33,8 @@ _CALLS: dict[str, tuple[Any, ...]] = {
     "set": (_n, *_BUF, *_BUF),
     "remove": (_n, *_BUF),
     "add": _BUF,
+    "move": (_n, _n),
+    "set_version": _BUF,
     "data": (_n, _n),
     "set_data": (_n, *_BUF),
     "import": (_h, _n),
@@ -45,7 +47,9 @@ _CALLS: dict[str, tuple[Any, ...]] = {
     "transform": (_n, *_F64, _n),
     "content": (_n,),
     "set_content": (_n, *_BUF),
-    "text": (_n, _n),
+    "text": (_n, _n, *_F64),
+    "visit": (_n, _n, *_F64),
+    "operations": _BUF,
     "texts": (*_U32, _n),
     "words": (_n,),
     "search": (*_BUF, _q, _q, _q, _n),

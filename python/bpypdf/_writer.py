@@ -6,7 +6,7 @@ import json
 import os
 from collections.abc import Iterable, Mapping
 from pathlib import Path
-from typing import IO, Any
+from typing import IO, TYPE_CHECKING, Any
 
 from . import errors
 from ._common import PdfDocument, StrByteType, page_indices
@@ -16,15 +16,21 @@ from ._reader import PdfReader
 from .constants import UserAccessPermissions
 from .generic import (
     ArrayObject,
+    ByteStringObject,
     DictionaryObject,
     Fit,
     IndirectObject,
     NameObject,
     RectangleObject,
+    StreamObject,
+    TreeObject,
     _Container,
     _load,
     to_pdf,
 )
+
+if TYPE_CHECKING:
+    from .xmp import XmpInformation
 
 _CLEAN = {"scripts": 1, "actions": 2, "attachments": 4, "multimedia": 8, "links": 16, "metadata": 32}
 
@@ -171,6 +177,43 @@ class PdfWriter(PdfDocument):
         if value is not None:
             self.add_metadata(value)
 
+    @property
+    def xmp_metadata(self) -> XmpInformation | None:
+        """The XMP metadata, parsed. Setting its entries changes the document at once."""
+        return super().xmp_metadata
+
+    @xmp_metadata.setter
+    def xmp_metadata(self, value: XmpInformation | bytes | None) -> None:
+        if value is None:
+            self.root_object.pop("/Metadata", None)
+            return
+        data = value if isinstance(value, bytes) else value.stream.get_data()
+        kind = {"/Type": NameObject("/Metadata"), "/Subtype": NameObject("/XML")}
+        self.root_object["/Metadata"] = self.add_object(StreamObject(kind, data))
+
+    @property
+    def pdf_header(self) -> str:
+        """The first line of the file, such as `%PDF-1.7`. Saving raises the version when a feature needs more."""
+        return f"%PDF-{self._doc.json('info')['version']}"
+
+    @pdf_header.setter
+    def pdf_header(self, value: str | bytes) -> None:
+        text = value.decode("latin-1") if isinstance(value, bytes) else value
+        if not text.startswith("%PDF-"):
+            raise ValueError(f"not a PDF header: {text[:20]!r}")
+        self._doc.call("set_version", text[5:].strip())
+
+    @property
+    def is_encrypted(self) -> bool:
+        """Always false: `encrypt` takes effect in the file that is written."""
+        return False
+
+    def generate_file_identifiers(self) -> None:
+        """Gives the file a new random `/ID`. The first half, when there is one, stays: it means the same document."""
+        old = self.trailer.get("/ID")
+        new = ByteStringObject(os.urandom(16))
+        self.trailer["/ID"] = ArrayObject([old[0] if isinstance(old, ArrayObject) and len(old) else new, new])
+
     def _page_ref(self, page: Any) -> IndirectObject:
         if isinstance(page, PageObject):
             page = self.get_page_number(page)
@@ -201,6 +244,19 @@ class PdfWriter(PdfDocument):
         up = parent.idnum if parent is not None else 0
         num = int(self._doc.call("add_outline", up, title, dest, uri, floats(color or (0, 0, 0)), flags))
         return IndirectObject(num, 0, self._doc)
+
+    def add_outline(self) -> None:
+        """In pypdf this exists and never worked. It raises the same error here."""
+        raise NotImplementedError("use add_outline_item()")
+
+    def get_outline_root(self) -> TreeObject:
+        """The object all bookmarks hang on, made when it is missing."""
+        root = self.root_object
+        if not isinstance(root.get("/Outlines"), DictionaryObject):
+            root["/Outlines"] = self.add_object(DictionaryObject({"/Type": NameObject("/Outlines")}))
+        elif not isinstance(root.raw_get("/Outlines"), IndirectObject):
+            root["/Outlines"] = self.add_object(DictionaryObject(root["/Outlines"].items()))
+        return TreeObject._live(self._doc, root.raw_get("/Outlines").idnum, "")  # type: ignore[no-any-return]
 
     def add_named_destination(self, title: str, page_number: int, fit: Fit | None = None) -> None:
         self._doc.call("add_dest", title, to_pdf((fit or Fit.fit())._array(self._page_ref(page_number)), self._doc))
@@ -272,6 +328,15 @@ class PdfWriter(PdfDocument):
     def viewer_preferences(self, value: Mapping[str, Any]) -> None:
         """Such as `{"/HideToolbar": True}`."""
         self.root_object["/ViewerPreferences"] = DictionaryObject(value)
+
+    def set_page_layout(self, layout: str) -> None:
+        self.page_layout = layout
+
+    def add_open_action(self, action: Mapping[str, Any]) -> None:
+        """Runs an action, such as `actions.JavaScript`, when the document is opened."""
+        if action.get("/S") != "/JavaScript" or not isinstance(action.get("/JS"), str):
+            raise ValueError("only JavaScript actions can run when a document is opened")
+        self.add_js(action["/JS"])
 
     def add_js(self, javascript: str) -> None:
         """Adds a script that viewers run when the document is opened."""
@@ -353,6 +418,39 @@ class PdfWriter(PdfDocument):
             self._doc.call("fill", name, json.dumps(texts), 1)
         if flatten:
             self.flatten()
+
+    def set_need_appearances_writer(self, state: bool = True) -> None:
+        """Asks viewers to draw the form fields themselves. bpypdf draws what it fills in, so it does not need this."""
+        if not isinstance(self.root_object.get("/AcroForm"), DictionaryObject):
+            self.root_object["/AcroForm"] = self.add_object(DictionaryObject({"/Fields": ArrayObject()}))
+        self.root_object["/AcroForm"]["/NeedAppearances"] = bool(state)
+
+    def reattach_fields(self, page: PageObject | None = None) -> list[DictionaryObject]:
+        """Adds fields that are on a page but missing from the form, and returns them."""
+        if not isinstance(self.root_object.get("/AcroForm"), DictionaryObject):
+            self.root_object["/AcroForm"] = self.add_object(DictionaryObject())
+        form = self.root_object["/AcroForm"]
+        if not isinstance(form.get("/Fields"), ArrayObject):
+            form["/Fields"] = ArrayObject()
+        fields = form["/Fields"]
+        known = {r.idnum for r in fields._raw_values() if isinstance(r, IndirectObject)}
+        added = []
+        for p in self.pages if page is None else [page]:
+            notes = p.annotations
+            for i in range(len(notes) if notes is not None else 0):
+                note = notes[i]  # type: ignore[index]
+                if not isinstance(note, DictionaryObject) or note.get("/Subtype") != "/Widget" or "/FT" not in note:
+                    continue
+                ref = notes.raw_get(i)  # type: ignore[union-attr]
+                if not isinstance(ref, IndirectObject):
+                    ref = self.add_object(DictionaryObject(note._raw_items()))
+                    notes[i] = ref  # type: ignore[index]
+                # A field with a parent is in the form already, below it.
+                if ref.idnum not in known and "/Parent" not in note:
+                    known.add(ref.idnum)
+                    fields.append(ref)
+                    added.append(ref.get_object())
+        return added
 
     def _is_button(self, name: str, value: str) -> bool:
         if not value.startswith("/"):

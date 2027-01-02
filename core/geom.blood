@@ -8,6 +8,10 @@ pub struct Mat { pub a: f64, pub b: f64, pub c: f64, pub d: f64, pub e: f64, pub
 @derive(Copy, Show)
 pub struct Rect { pub x0: f64, pub y0: f64, pub x1: f64, pub y1: f64 }
 
+pub fn Mat.list(m: Mat) -> Vec<f64> { [m.a, m.b, m.c, m.d, m.e, m.f] }
+
+pub fn Mat.same(m: Mat, n: Mat) -> bool { m.a == n.a && m.b == n.b && m.c == n.c && m.d == n.d && m.e == n.e && m.f == n.f }
+
 pub fn Mat.id() -> Mat { Mat { a: 1.0, b: 0.0, c: 0.0, d: 1.0, e: 0.0, f: 0.0 } }
 
 /// Applies `m` first, then `n`.

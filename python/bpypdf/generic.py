@@ -147,6 +147,10 @@ class IndirectObject(PdfObject):
             return NullObject()
         return _load(self._doc, self.idnum, "")
 
+    @property
+    def indirect_reference(self) -> IndirectObject:
+        return self
+
     def __repr__(self) -> str:
         return f"IndirectObject({self.idnum}, {self.generation})"
 
@@ -163,7 +167,7 @@ class IndirectObject(PdfObject):
 # ---- Values to and from the engine ---------------------------------------------------------------
 
 
-def _wrap(doc: Document, v: Any) -> Any:
+def _wrap(doc: Document | None, v: Any) -> Any:
     """Turns the engine's JSON into an object."""
     if v is None:
         return NullObject()
@@ -182,6 +186,7 @@ def _wrap(doc: Document, v: Any) -> Any:
     if "r" in v:
         return IndirectObject(v["r"][0], v["r"][1], doc)
     num, path = v["at"]
+    assert doc is not None
     if "a" in v:
         return ArrayObject._live(doc, num, path)
     if "x" in v:
@@ -199,7 +204,7 @@ def _load(doc: Document, num: int, path: str, follow: bool = True) -> Any:
     return _wrap(doc, raw)
 
 
-def to_pdf(value: Any, doc: Document) -> str:
+def to_pdf(value: Any, doc: Document | None) -> str:
     """PDF syntax for a value about to be stored in `doc`. Objects of other documents are copied over."""
     if value is None or isinstance(value, NullObject):
         return "null"
@@ -219,9 +224,12 @@ def to_pdf(value: Any, doc: Document) -> str:
         return f"<{_text_bytes(value).hex()}>"
     if isinstance(value, (bytes, bytearray)):
         return f"<{bytes(value).hex()}>"
-    if isinstance(value, IndirectObject):
+    if doc is None:
+        if isinstance(value, (IndirectObject, StreamObject)):
+            raise TypeError("content cannot hold a reference or a stream")
+    elif isinstance(value, IndirectObject):
         return _reference(value._doc, value.idnum, doc)
-    if isinstance(value, _Container):
+    elif isinstance(value, _Container):
         if value._doc is not None and value._path == "" and value._num > 0:
             return _reference(value._doc, value._num, doc)
         if isinstance(value, StreamObject):
@@ -237,7 +245,7 @@ def to_pdf(value: Any, doc: Document) -> str:
     raise TypeError(f"{type(value).__name__} cannot be stored in a PDF")
 
 
-def _dict_syntax(value: Mapping[Any, Any], doc: Document) -> str:
+def _dict_syntax(value: Mapping[Any, Any], doc: Document | None) -> str:
     items = value._raw_items() if isinstance(value, DictionaryObject) else value.items()
     return "<<" + " ".join(f"/{_escape(k)} {to_pdf(v, doc)}" for k, v in items) + ">>"
 
@@ -486,7 +494,213 @@ class StreamObject(DictionaryObject):
             self._doc.call("set_data", self._num, data)
 
 
-DecodedStreamObject = EncodedStreamObject = ContentStream = StreamObject
+DecodedStreamObject = EncodedStreamObject = StreamObject
+
+
+class ContentStream(StreamObject):
+    """Drawing commands. `operations` lists them as `(operands, operator)` and can be changed.
+
+    `stream` is a stream, or an array of streams to join. Changes reach a document when the content
+    is assigned to a page. With `forced_encoding="bytes"` strings stay as they are in the file: what
+    they say depends on the font.
+    """
+
+    def __init__(self, stream: Any = None, pdf: Any = None, forced_encoding: Any = None) -> None:
+        source = stream.get_object() if isinstance(stream, PdfObject) else stream
+        parts = [v.get_object() for v in source] if isinstance(source, (list, ArrayObject)) else [source]
+        self._operations: list[tuple[Any, bytes]] | None = None
+        self._as_bytes = forced_encoding == "bytes"
+        super().__init__(
+            data=b"\n".join(p if isinstance(p, bytes) else p.get_data() for p in parts if isinstance(p, (bytes, StreamObject)))
+        )
+
+    @property
+    def _bytes(self) -> bytes:
+        if self._operations is not None:
+            self._data_bytes = _operations_syntax(self._operations)
+        return self._data_bytes
+
+    @_bytes.setter
+    def _bytes(self, data: bytes) -> None:
+        self._operations, self._data_bytes = None, data
+
+    def _attach(self, doc: Document, num: int, path: str) -> None:
+        super()._attach(doc, num, path)
+        self._operations = None
+
+    @property
+    def operations(self) -> list[tuple[Any, bytes]]:
+        if self._operations is None:
+            self._operations = _read_operations(self.get_data(), self._as_bytes)
+        return self._operations
+
+    @operations.setter
+    def operations(self, value: Iterable[tuple[Any, bytes]]) -> None:
+        self._operations = list(value)
+        if self._doc is not None:
+            super().set_data(_operations_syntax(self._operations))
+
+    def set_data(self, data: bytes) -> None:
+        super().set_data(data)
+        self._operations = None
+
+    def isolate_graphics_state(self) -> None:
+        """Puts the content between `q` and `Q`, so what it sets does not reach what follows."""
+        self.set_data(b"q\n" + self.get_data() + b"\nQ\n")
+
+
+def _free(v: Any, as_bytes: bool) -> Any:
+    """A value from content: the engine's JSON with everything inside it."""
+    if isinstance(v, dict):
+        if "a" in v:
+            return ArrayObject([_free(x, as_bytes) for x in v["a"]])
+        if "d" in v:
+            return DictionaryObject({_unescape(k): _free(x, as_bytes) for k, x in v["d"]})
+        if as_bytes and "s" in v:
+            return ByteStringObject(bytes.fromhex(v["s"]))
+    return _wrap(None, v)
+
+
+def _read_operations(data: bytes, as_bytes: bool) -> list[tuple[Any, bytes]]:
+    from ._engine import Document
+
+    doc = Document.blank()
+    try:
+        raw = doc.json("operations", data)
+    finally:
+        doc.close()
+    out: list[tuple[Any, bytes]] = []
+    for name, args in raw:
+        out.append((_free_operands(args, as_bytes), name.encode("utf-8", "replace")))
+    return out
+
+
+def _free_operands(raw: Any, as_bytes: bool) -> Any:
+    if isinstance(raw, dict):
+        return {"settings": _free(raw["settings"], as_bytes), "data": bytes.fromhex(raw["data"])}
+    return [_free(v, as_bytes) for v in raw]
+
+
+def _operations_syntax(operations: Iterable[tuple[Any, bytes]]) -> bytes:
+    lines = []
+    for operands, operator in operations:
+        if operator == b"INLINE IMAGE":
+            settings = " ".join(f"/{_escape(k)} {to_pdf(v, None)}" for k, v in operands["settings"].items())
+            lines.append(b"BI " + settings.encode("ascii") + b"\nID " + operands["data"] + b"\nEI")
+        else:
+            name = operator.encode("ascii") if isinstance(operator, str) else operator
+            lines.append(" ".join([to_pdf(v, None) for v in operands]).encode("ascii") + b" " + name if operands else name)
+    return b"\n".join(lines)
+
+
+class TreeObject(DictionaryObject):
+    """A node of a tree whose children are linked by `/First`, `/Next`, `/Prev` and `/Last`, as bookmarks are."""
+
+    def _node(self, key: str) -> TreeObject | None:
+        ref = self.raw_get(key) if key in self else None
+        if not isinstance(ref, IndirectObject) or ref._doc is None or not isinstance(ref.get_object(), DictionaryObject):
+            return None
+        return TreeObject._live(ref._doc, ref.idnum, "")  # type: ignore[no-any-return]
+
+    def has_children(self) -> bool:
+        return "/First" in self
+
+    def children(self) -> Iterator[TreeObject]:
+        child, seen = self._node("/First"), set()
+        while child is not None and child._num not in seen:
+            seen.add(child._num)
+            yield child
+            child = child._node("/Next")
+
+    def add_child(self, child: Any, pdf: Any = None) -> IndirectObject:
+        """Adds an object of this document as the last child."""
+        return self.insert_child(child, None, pdf)
+
+    def insert_child(self, child: Any, before: Any, pdf: Any = None, inc_parent_counter: Any = None) -> IndirectObject:
+        """Adds an object of this document in front of another child, or at the end."""
+        ref = child.indirect_reference
+        if self._doc is None or ref is None or ref._doc is not self._doc:
+            raise ValueError("the child is not an object of this document")
+        kids = [k._num for k in self.children()]
+        if ref.idnum in kids or ref.idnum == self._num:
+            raise ValueError("the child is in the tree already")
+        at = before.indirect_reference.idnum if before is not None else None
+        kids.insert(kids.index(at) if at in kids else len(kids), ref.idnum)
+        self._link(kids)
+        return ref  # type: ignore[no-any-return]
+
+    def remove_child(self, child: Any) -> None:
+        ref = child.indirect_reference
+        kids = [k._num for k in self.children()]
+        if ref is None or ref.idnum not in kids:
+            raise ValueError("this is not a child of the node")
+        kids.remove(ref.idnum)
+        for key in ("/Parent", "/Prev", "/Next"):
+            ref.get_object().pop(key, None)
+        self._link(kids)
+
+    def remove_from_tree(self) -> None:
+        parent = self._node("/Parent")
+        if parent is None:
+            raise ValueError("the node has no parent")
+        parent.remove_child(self)
+
+    def empty_tree(self) -> None:
+        """Removes all children."""
+        for child in list(self.children()):
+            self.remove_child(child)
+
+    def _link(self, kids: list[int]) -> None:
+        refs = [IndirectObject(n, 0, self._doc) for n in kids]
+        for i, ref in enumerate(refs):
+            node = ref.get_object()
+            node["/Parent"] = self.indirect_reference
+            for key, other in (("/Prev", i - 1), ("/Next", i + 1)):
+                if 0 <= other < len(refs):
+                    node[key] = refs[other]
+                else:
+                    node.pop(key, None)
+        for key, end in (("/First", 0), ("/Last", -1)):
+            if refs:
+                self[key] = refs[end]
+            else:
+                self.pop(key, None)
+        # `/Count` is how many items show below a node, and negative while the node is closed.
+        at: TreeObject | None = self
+        seen = set()
+        while at is not None and at._num not in seen:
+            seen.add(at._num)
+            total = sum(1 + max(int(k.get("/Count", 0)), 0) for k in at.children())
+            if total:
+                at["/Count"] = -total if int(at.get("/Count", 0)) < 0 else total
+            else:
+                at.pop("/Count", None)
+            at = at._node("/Parent")
+
+
+def create_string_object(string: str | bytes, forced_encoding: Any = None) -> TextStringObject | ByteStringObject:
+    """A text for a PDF. Bytes are read as PDF text, or by an encoding, a list or a dictionary of characters."""
+    if isinstance(string, str):
+        return TextStringObject(string)
+    if not isinstance(string, bytes):
+        raise TypeError("a string is text or bytes")
+    if forced_encoding == "bytes":
+        return ByteStringObject(string)
+    if isinstance(forced_encoding, str):
+        out = TextStringObject(string.decode(forced_encoding))
+    elif isinstance(forced_encoding, (list, dict)):
+        table = forced_encoding if isinstance(forced_encoding, dict) else dict(enumerate(forced_encoding))
+        out = TextStringObject("".join(table.get(b, chr(b)) for b in string))
+    else:
+        from ._engine import Document
+
+        doc = Document.blank()
+        try:
+            out = _load(doc, int(doc.call("add", f"<{string.hex()}>")), "")
+        finally:
+            doc.close()
+    out._raw = string
+    return out
 
 
 # ---- Rectangles, fits, destinations --------------------------------------------------------------

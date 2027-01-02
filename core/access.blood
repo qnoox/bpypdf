@@ -32,7 +32,7 @@ priv fn push_step(mut path: str, key: str) {
 /// for containers `{"at":[num,path],"d":[[key,value]..]}`, `"a":[value..]` or, for a stream, `"x"`.
 /// Containers inside a container are given by kind only: `{"d":0}`.
 pub fn Doc.value_json(d: Doc, num: u32, path: str, follow: bool) -> str fails { Error } {
-    if num > 0 { d.need_open()? }
+    d.need_readable(num)?
     let trailer: Obj = if num == 0 { .Dict(d.trailer.clone()) } else { .Null }
     let base = num
     let here = ""
@@ -42,6 +42,7 @@ pub fn Doc.value_json(d: Doc, num: u32, path: str, follow: bool) -> str fails { 
             for _ in 0..32 {
                 let .Ref { num, .. } = cur else { break }
                 base = num
+                d.need_readable(num)?
                 here = ""
                 cur = d.at(num)
             }
@@ -53,6 +54,7 @@ pub fn Doc.value_json(d: Doc, num: u32, path: str, follow: bool) -> str fails { 
         for _ in 0..32 {
             let .Ref { num, .. } = cur else { break }
             base = num
+            d.need_readable(num)?
             here = ""
             cur = d.at(num)
         }
@@ -70,6 +72,11 @@ pub fn Doc.value_json(d: Doc, num: u32, path: str, follow: bool) -> str fails { 
         _ => push_json(mut out, cur)
     }
     std.text.from_utf8_lossy(out.view_of())
+}
+
+/// While a file is locked, its trailer and how it is encrypted can still be read.
+priv fn Doc.need_readable(d: Doc, num: u32) fails { Error } {
+    if num > 0 && d.is_locked() && ref_of(d.trailer, "Encrypt") != .Some(num) { fail .Locked }
 }
 
 priv fn push_place(mut out: std.bytes.Bytes, num: u32, path: str) {
@@ -107,7 +114,7 @@ priv fn push_json(mut out: std.bytes.Bytes, o: Obj) {
         .Name(n) => { out.push_str("{\"n\":"); out.push_str(std.json.encode(n)); out.push_byte('}') }
         .Str(s) => {
             out.push_str("{\"s\":\"")
-            for b in s { out.push_byte(HEX_LOW[(b >> 4).to_u64()]); out.push_byte(HEX_LOW[(b & 15).to_u64()]) }
+            push_hex(mut out, s)
             out.push_str("\",\"t\":")
             out.push_str(std.json.encode(text_of(s)))
             out.push_byte('}')
@@ -116,6 +123,34 @@ priv fn push_json(mut out: std.bytes.Bytes, o: Obj) {
         .Array(_) => out.push_str("{\"a\":0}")
         .Dict(_) => out.push_str("{\"d\":0}")
         .Stream(_) => out.push_str("{\"x\":0}")
+    }
+}
+
+priv fn push_hex(mut out: std.bytes.Bytes, s: [u8]) {
+    for b in s { out.push_byte(HEX_LOW[(b >> 4).to_u64()]); out.push_byte(HEX_LOW[(b & 15).to_u64()]) }
+}
+
+/// The same with everything inside containers: `{"a":[value..]}` and `{"d":[[key,value]..]}`.
+priv fn push_whole(mut out: std.bytes.Bytes, o: Obj, depth: u64) {
+    if depth > MAX_DEPTH { out.push_str("null"); return }
+    match o {
+        .Array(xs) => {
+            out.push_str("{\"a\":[")
+            for i in 0..xs.len() { if i > 0 { out.push_byte(',') }; push_whole(mut out, xs[i], depth + 1) }
+            out.push_str("]}")
+        }
+        .Dict(x) => {
+            out.push_str("{\"d\":[")
+            for i in 0..x.items.len() {
+                out.push_str(if i > 0 { ",[" } else { "[" })
+                out.push_str(std.json.encode(x.items[i].key))
+                out.push_byte(',')
+                push_whole(mut out, x.items[i].val, depth + 1)
+                out.push_byte(']')
+            }
+            out.push_str("]}")
+        }
+        _ => push_json(mut out, o)
     }
 }
 
@@ -187,11 +222,30 @@ priv fn put_in_dict(mut d: Dict, key: str, rest: str, move val: Option<Obj>) -> 
     d.remove(key)
 }
 
-/// The data of the stream object `num`, decoded or as stored. An image stays in its own format.
+/// The version written in the header: a digit, a dot and a digit.
+pub fn Doc.set_version(mut d: Doc, v: str) fails { Error } {
+    let b: [u8] = v
+    if b.len() != 3 || !is_digit(b[0]) || b[1] != '.' || !is_digit(b[2]) { fail .Argument("a version is such as 1.7") }
+    d.version = v.clone()
+}
+
+/// Puts object `from` in the place of object `to`, and leaves nothing at `from`.
+pub fn Doc.move_object(mut d: Doc, from: u32, to: u32) fails { Error } {
+    d.need_open()?
+    let i = d.slot(from) ?? fail .Argument("no object $from")
+    if d.slot(to).is_none() { fail .Argument("no object $to") }
+    let o = std.mem.replace(mut d.objs[i], .Null)
+    d.put(to, move o)?
+}
+
+/// The data of the stream object `num`, decoded or as stored. An image stays in its own format, and
+/// fax data is given the TIFF header it needs to be one.
 pub fn Doc.stream_data(d: Doc, num: u32, decoded: bool) -> Vec<u8> fails { Error } {
     d.need_open()?
     let .Stream(s) = d.at(num) else { fail .Argument("object $num is not a stream") }
-    if decoded { d.decode(s, MAX_STREAM)?.bytes } else { d.raw(s) }
+    if !decoded { return d.raw(s) }
+    let got = d.decode(s, MAX_STREAM)?
+    if got.codec == "CCITTFaxDecode" { d.fax_tiff(s.dict, got.bytes) } else { got.bytes }
 }
 
 /// Replaces the data of stream object `num`, compressed when that helps.

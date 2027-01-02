@@ -37,8 +37,137 @@ priv struct State {
     font: u32
 }
 
+/// Text that belongs together for a caller who wants to see each piece: it ends where the font, the
+/// transformation or the text object changes, and at the end of a line.
+@derive(Copy)
+pub struct Run {
+    /// Its first character, as an index into `PageText.glyphs`.
+    pub from: u64
+    /// Whether it begins a piece even in the middle of a line.
+    pub cut: bool
+    /// The log entry during which it was complete.
+    pub until: u64
+    pub ctm: Mat, pub line: Mat
+    /// Index into the font cache plus one.
+    pub font: u32
+    pub size: f64
+}
+
+/// What happens on a page, for visitor functions. It costs time, so it is off unless asked for.
+pub struct Log {
+    priv on: bool
+    /// Operators are written down too, and not only text.
+    priv steps: bool
+    /// JSON. An operator is `[name, operands, ctm, line]`, and its end `[ctm, line]`. Matrices are
+    /// indices into `mats`.
+    pub entries: std.bytes.Bytes
+    pub count: u64
+    pub mats: Vec<Mat>
+    priv last: (u64, u64)
+    pub runs: Vec<Run>
+    /// The next character begins a run: 2 for certain, 1 if it is on another line.
+    priv fresh: u8
+}
+
+/// Steps written down for one page.
+pub const MAX_STEPS: u64 = 1_000_000
+
+pub fn Log.new(on: bool, steps: bool) -> Log {
+    Log { on, steps, entries: std.bytes.Bytes.new(), count: 0, mats: [Mat.id()], last: (0, 0), runs: [], fresh: 2 }
+}
+
+/// Everything shown so far is complete.
+priv fn Log.cut(mut g: Log) {
+    g.fresh = 2
+    let n = g.runs.len()
+    if n > 0 && g.runs[n - 1].until == NEVER { g.runs[n - 1].until = g.count }
+}
+
+pub const NEVER: u64 = 0xffff_ffff_ffff_ffff
+
+priv fn Log.place(mut g: Log, ctm: Mat, line: Mat) {
+    if !g.mats[g.last.0].same(ctm) { g.mats.push(ctm); g.last = (g.mats.len() - 1, g.last.1) }
+    if !g.mats[g.last.1].same(line) { g.mats.push(line); g.last = (g.last.0, g.mats.len() - 1) }
+    g.entries.push_str("${g.last.0},${g.last.1}]")
+    g.count += 1
+}
+
+priv fn Log.begin(mut g: Log, op: [u8], src: [u8], ctm: Mat, line: Mat) fails { Error } {
+    if g.count >= MAX_STEPS * 2 { fail .Limit("the page has too many drawing operators for visitor functions") }
+    g.entries.push_str(if g.count > 0 { ",[" } else { "[" })
+    push_operation(mut g.entries, op, src)?
+    g.entries.push_byte(',')
+    g.place(ctm, line)
+}
+
+priv fn Log.end(mut g: Log, ctm: Mat, line: Mat) {
+    g.entries.push_str(",[")
+    g.place(ctm, line)
+}
+
+/// `"name",[operands]` for one operator. `src` is its operands or, for `BI`, the inline image.
+pub fn push_operation(mut out: std.bytes.Bytes, op: [u8], src: [u8]) fails { Error } {
+    if std.bytes.eq(op, b"BI") {
+        let s = read_inline(src, false)?
+        out.push_str("\"INLINE IMAGE\",{\"settings\":")
+        push_whole(mut out, .Dict(s.dict.clone()), 0)
+        out.push_str(",\"data\":\"")
+        if s.data is .Owned(b) { push_hex(mut out, b) }
+        out.push_str("\"}")
+        return
+    }
+    out.push_str(std.json.encode(std.text.from_utf8_lossy(op)))
+    out.push_str(",[")
+    let p: u64 = 0
+    let first = true
+    while true {
+        // What cannot be read has no effect on the page either.
+        let tok = try { next_token(src, mut p, 0, false)? } catch { _ => break }
+        match move tok {
+            .End => break
+            .Value(v) => {
+                if !first { out.push_byte(',') }
+                first = false
+                push_whole(mut out, v, 0)
+            }
+            _ => {}
+        }
+    }
+    out.push_byte(']')
+}
+
+/// The operators of a content stream as a JSON list of `[name, operands]`.
+pub fn operations_json(src: [u8]) -> Vec<u8> fails { Error } {
+    let out = std.bytes.Bytes.new()
+    out.push_byte('[')
+    let p: u64 = 0
+    let from: u64 = 0
+    let count: u64 = 0
+    while true {
+        match move next_token(src, mut p, 0, false)? {
+            .End => break
+            .Word { start, end } => {
+                let image = std.bytes.eq(src[start..end], b"BI")
+                if image { p = skip_inline_image(src, p) }
+                if count >= MAX_STEPS { fail .Limit("the content has too many operators") }
+                out.push_str(if count > 0 { ",[" } else { "[" })
+                push_operation(mut out, src[start..end], if image { src[end..p] } else { src[from..start] })?
+                out.push_byte(']')
+                count += 1
+                from = p
+            }
+            _ => {}
+        }
+    }
+    out.push_byte(']')
+    out.view_of().to_vec()
+}
+
 priv struct Reader {
     out: PageText
+    log: Log
+    /// Directions to read: bit 0 for upright text, then 90, 180 and 270 degrees.
+    sides: u32
     gs: State
     stack: Vec<State>
     tm: Mat
@@ -57,6 +186,14 @@ priv struct Part { end: u64, shift: f64 }
 
 /// Every character on page `num`, in the order it is drawn.
 pub fn Doc.page_text(d: Doc, num: u32, mut cache: FontCache) -> PageText fails { Error } {
+    let log = Log.new(false, false)
+    d.read_page(num, mut cache, ALL_SIDES, mut log)?
+}
+
+pub const ALL_SIDES: u32 = 15
+
+/// The same for the directions in `sides`, keeping a log. `num` may also be a form XObject.
+pub fn Doc.read_page(d: Doc, num: u32, mut cache: FontCache, sides: u32, mut log: Log) -> PageText fails { Error } {
     if cache.edits != d.edits {
         cache.map.clear()
         cache.fonts.clear()
@@ -64,13 +201,20 @@ pub fn Doc.page_text(d: Doc, num: u32, mut cache: FontCache) -> PageText fails {
     }
     let gs = State { ctm: Mat.id(), size: 0.0, spacing: 0.0, word: 0.0, stretch: 1.0, leading: 0.0, rise: 0.0, font: 0 }
     let t = Reader {
-        out: PageText { glyphs: [], pool: [] }, gs, stack: [], tm: Mat.id(), line: Mat.id(), ops: 0, bytes: 0, active: [], marks: [],
+        out: PageText { glyphs: [], pool: [] }, log: std.mem.replace(mut log, Log.new(false, false)), sides, gs, stack: [], tm: Mat.id(), line: Mat.id(), ops: 0, bytes: 0, active: [], marks: [],
     }
-    let page = d.page_dict(num)?
-    let src = d.content(num)?
-    if d.get_dict(page, "Resources") is .Some(res) { d.run(mut t, mut cache, src, res, 0)? }
-    else { d.run(mut t, mut cache, src, Dict.new(), 0)? }
-    let Reader { out, .. } = move t
+    if d.at(num) is .Stream(s) {
+        t.active.push(num)
+        let src = d.decode(s, MAX_STREAM)?.bytes
+        if d.get_dict(s.dict, "Resources") is .Some(res) { d.run(mut t, mut cache, src, res, 1)? }
+    } else {
+        let page = d.page_dict(num)?
+        let src = d.content(num)?
+        if d.get_dict(page, "Resources") is .Some(res) { d.run(mut t, mut cache, src, res, 0)? }
+        else { d.run(mut t, mut cache, src, Dict.new(), 0)? }
+    }
+    let Reader { out, log: done, .. } = move t
+    log = move done
     out
 }
 
@@ -90,6 +234,8 @@ priv fn Doc.run(d: Doc, mut t: Reader, mut cache: FontCache, src: [u8], res: Dic
     let actual: Option<str> = .None
     let fonts: Map<str, u32> = Map.new()
     let p: u64 = 0
+    // Where the operands of the next operator begin.
+    let args: u64 = 0
     while p < n {
         let b = src[p]
         if is_space(b) { p += 1; continue }
@@ -120,7 +266,23 @@ priv fn Doc.run(d: Doc, mut t: Reader, mut cache: FontCache, src: [u8], res: Dic
         let op: u32 = 0
         let from = p
         while p < n && is_regular(src[p]) { op = (op & 0xffff) << 8 | src[p].to_u32(); p += 1 }
-        if p - from > 3 { count = 0; continue }
+        if t.log.on {
+            let stop = if op == 0x4249 { skip_inline_image(src, p) } else { p }
+            if t.log.steps {
+                if op == 0x4249 { t.log.begin(src[from..p], src[p..stop], t.gs.ctm, t.line)? }
+                else { t.log.begin(src[from..p], src[args..from], t.gs.ctm, t.line)? }
+            }
+            args = stop
+            // BT, ET, cm, Tf, Do
+            if op == 0x4254 || op == 0x4554 || op == 0x636d || op == 0x5466 || op == 0x446f { t.log.cut() }
+            // Td, TD, Tm, T*, ', "
+            else if t.log.fresh == 0 && (op == 0x5464 || op == 0x5444 || op == 0x546d || op == 0x542a || op == 0x27 || op == 0x22) { t.log.fresh = 1 }
+        }
+        if p - from > 3 {
+            if t.log.steps { t.log.end(t.gs.ctm, t.line) }
+            count = 0
+            continue
+        }
         t.ops += 1
         if t.ops > MAX_PAGE_OPS { fail .Limit("the page has too many drawing operators") }
         match op {
@@ -204,6 +366,10 @@ priv fn Doc.run(d: Doc, mut t: Reader, mut cache: FontCache, src: [u8], res: Dic
             // BI
             0x4249 => p = skip_inline_image(src, p)
             _ => {}
+        }
+        if t.log.on {
+            if op == 0x446f { t.log.cut() }
+            if t.log.steps { t.log.end(t.gs.ctm, t.line) }
         }
         count = 0
         name = (0, 0)
@@ -334,7 +500,28 @@ priv fn Reader.show_parts(mut t: Reader, cache: FontCache, text: [u8], parts: [P
 priv fn Reader.show(mut t: Reader, cache: FontCache, s: [u8]) fails { Error } {
     if t.gs.font == 0 || s.is_empty() { return }
     if t.out.glyphs.len() + s.len() > MAX_GLYPHS { fail .Limit("the page has too many characters") }
+    if t.sides != ALL_SIDES && (t.sides >> t.side() & 1) == 0 {
+        // Moves on, but leaves no characters.
+        let n = t.out.glyphs.len()
+        t.show_with(cache.fonts[(t.gs.font - 1).to_u64()], s)
+        t.out.glyphs.truncate(n)
+        return
+    }
+    if t.log.on && t.log.fresh > 0 {
+        let n = t.log.runs.len()
+        if n > 0 && t.log.runs[n - 1].until == NEVER { t.log.runs[n - 1].until = t.log.count }
+        t.log.runs.push(Run {
+            from: t.out.glyphs.len(), cut: t.log.fresh == 2, until: NEVER, ctm: t.gs.ctm, line: t.line, font: t.gs.font, size: t.gs.size,
+        })
+        t.log.fresh = 0
+    }
     t.show_with(cache.fonts[(t.gs.font - 1).to_u64()], s)
+}
+
+/// The direction of the text in quarter turns, as pypdf tells them apart.
+priv fn Reader.side(t: Reader) -> u32 {
+    let m = t.tm.then(t.gs.ctm)
+    if m.d > 1.0e-6 { 0 } else if m.d < -1.0e-6 { 2 } else if m.b > 0.0 { 1 } else { 3 }
 }
 
 priv fn Reader.show_with(mut t: Reader, f: Font, s: [u8]) {

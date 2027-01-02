@@ -106,8 +106,6 @@ def test_options(reader):
     assert p.extract_text(0, 90, orientations=(0,)) == "First page"
     with pytest.raises(ValueError):
         p.extract_text(extraction_mode="nice")
-    with pytest.raises(NotImplementedError):
-        p.extract_text(visitor_text=print)
 
 
 @pytest.mark.parametrize("content", [

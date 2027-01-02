@@ -4,7 +4,7 @@ import io
 
 import pytest
 
-from bpypdf import PdfReader
+from bpypdf import PdfReader, PdfWriter
 from samples import deflate, obj, pages
 
 Image = pytest.importorskip("PIL.Image")
@@ -76,6 +76,9 @@ def test_fax_becomes_tiff():
     (image,) = page(obj(data, **head(32, 8, parms))).images
     got = image.image.convert("1")
     assert got.size == (32, 8) and (got.getpixel((5, 3)) == 0) and got.getpixel((0, 0)) == 255
+    # The same from the object itself, as in pypdf. The raw data stays raw.
+    stream = image.indirect_reference.get_object()
+    assert stream.get_data() == image.data and stream.get_raw_data() == data
 
 
 def test_inline_images():
@@ -124,3 +127,46 @@ def test_a_pdf_cannot_put_a_path_in_an_image_name(tmp_path):
         assert not set(image.name) & set("/\\:\0\n\x1b") and not image.name.startswith(".") and len(image.name) < 120
         (tmp_path / image.name).write_bytes(image.data)
         assert (tmp_path / image.name).parent == tmp_path
+
+
+def two_pages_one_image():
+    res = "/Resources<</XObject<</Im0 50 0 R>>>>"
+    image = obj(bytes(12), **head(2, 2, "/ColorSpace/DeviceRGB/BitsPerComponent 8/OC 51 0 R/SMask 52 0 R"))
+    mask = obj(bytes(4), **head(2, 2, "/ColorSpace/DeviceGray/BitsPerComponent 8"))
+    draw = "q 99 0 0 99 9 9 cm /Im0 Do Q"
+    return PdfWriter(clone_from=pages(draw, draw, page=res, more={50: image, 51: "<</Type/OCG/Name(layer)>>", 52: mask}))
+
+
+@pytest.mark.parametrize("mode", ["RGB", "L", "1", "P", "CMYK"])
+def test_replace(mode, check):
+    w = two_pages_one_image()
+    new = Image.new("RGB", (30, 20), (200, 30, 60)).convert(mode)
+    image = w.pages[0].images[0]
+    image.replace(new, **({"quality": 95} if mode in ("RGB", "L", "CMYK") else {}))
+    assert (image.width, image.height) == (30, 20)
+    want = new.convert("RGB").getpixel((3, 3))
+    # pypdf takes the colour table that Pillow writes for a text, and gets other colours.
+    for doc in (w, PdfReader(w.to_bytes()), *([check(w)] if mode != "P" else [])):
+        for p in doc.pages:
+            got = p.images[0].image
+            assert got.size == (30, 20) and got.convert("RGB").getpixel((3, 3)) == pytest.approx(want, abs=6), mode
+    replaced = check(w).pages[1]["/Resources"]["/XObject"]["/Im0"]
+    assert replaced["/OC"]["/Name"] == "layer" and "/SMask" not in replaced, "a hidden layer stays hidden, the old mask goes"
+    assert bytes(12) not in w.to_bytes(compact=False)
+
+
+def test_replace_keeps_transparency(check):
+    w = two_pages_one_image()
+    new = Image.new("RGBA", (16, 16), (10, 200, 10, 0))
+    new.paste((200, 10, 10, 255), (0, 0, 16, 8))
+    w.pages[0].images[0].replace(new)
+    got = check(w).pages[0].images[0].image
+    assert got.mode == "RGBA" and got.getpixel((3, 12))[3] == 0 and got.getpixel((3, 3))[3] == 255
+
+
+def test_what_cannot_be_replaced():
+    w = PdfWriter(clone_from=pages(b"BI /W 1 /H 1 /CS /G /BPC 8 ID x EI"))
+    with pytest.raises(TypeError):
+        w.pages[0].images[0].replace(Image.new("L", (1, 1)))
+    with pytest.raises(TypeError):
+        two_pages_one_image().pages[0].images[0].replace(b"not a picture")

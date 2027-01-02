@@ -15,6 +15,16 @@ from bpypdf import PdfReader, PdfWriter, errors
 from samples import FORM, deflate, form, hostile, line, obj, pages, pdf
 
 
+def tolerate(act) -> None:
+    """For parts that may fail on their own, with an error meant for the caller."""
+    try:
+        act()
+    except errors.BloodTrapError:
+        raise
+    except (errors.PyPdfError, ValueError):
+        pass
+
+
 def use(data: bytes) -> None:
     """Runs everything a reader and writer can do. Only documented errors may come out."""
     r = PdfReader(data)
@@ -25,16 +35,24 @@ def use(data: bytes) -> None:
     r.search("a")
     for p in r.pages[:5]:
         p.extract_words()
+        seen: list[str] = []
+        text = p.extract_text(
+            visitor_text=lambda t, *_: seen.append(t),  # noqa: B023
+            visitor_operand_before=lambda *_: None,
+        )
+        assert "".join(seen) == text == p.extract_text()
+        p.extract_text(orientations=(90, 180), space_width=300)
+        tolerate(lambda p=p: p.replace_contents(p.get_contents()))
         for image in p.images:
-            try:
-                _ = image.data
-            except errors.BloodTrapError:
-                raise
-            except errors.PyPdfError:
-                pass
+            tolerate(lambda image=image: image.data)
+    tolerate(lambda: r.xmp_metadata and r.xmp_metadata.dc_title)
+    _ = r.xfa, r.threads, r.open_destination, [r.get_pages_showing_field(f) for f in (r.get_fields() or {}).values()]
     _ = r.metadata, r.outline, r.named_destinations, r.page_labels, r.get_fields(), r.attachments, r.audit()
     w = PdfWriter()
     w.append(r)
+    w.reattach_fields()
+    w.add_form_topname("top")
+    w.get_outline_root().empty_tree()
     w.flatten()
     w.sanitize()
     w.compress_identical_objects()
