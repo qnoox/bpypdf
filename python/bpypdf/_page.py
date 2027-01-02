@@ -12,7 +12,7 @@ from typing import TYPE_CHECKING, Any, Literal, overload
 from . import errors
 from ._engine import Document, floats
 from ._redact import Files, Fill, redact
-from ._visit import TextRequest, Visitor
+from ._visit import ALL_SIDES, PLAIN_TEXT, TextRequest, Visitor
 from .generic import (
     ArrayObject,
     ContentStream,
@@ -272,7 +272,7 @@ class PageObject(DictionaryObject):
     def extract_text(
         self,
         *args: Any,
-        orientations: int | Iterable[int] = (0, 90, 180, 270),
+        orientations: int | Iterable[int] = ALL_SIDES,
         space_width: float | None = None,
         visitor_operand_before: Visitor | None = None,
         visitor_operand_after: Visitor | None = None,
@@ -294,6 +294,10 @@ class PageObject(DictionaryObject):
         `layout_mode_space_vertically`, `layout_mode_scale_weight`, `layout_mode_strip_rotated` and
         `layout_mode_font_height_weight`. Rotated text stays unless `layout_mode_strip_rotated` is true.
         """
+        if not (args or options or visitor_operand_before or visitor_operand_after or visitor_text or space_width is not None) and (
+            orientations is ALL_SIDES and extraction_mode == "plain"
+        ):
+            return self._document.call("text", self._num, *PLAIN_TEXT).decode()
         ask = TextRequest(
             args, orientations, space_width, extraction_mode, visitor_operand_before, visitor_operand_after, visitor_text, options
         )
@@ -302,7 +306,7 @@ class PageObject(DictionaryObject):
     def extract_xform_text(
         self,
         xform: StreamObject,
-        orientations: int | Iterable[int] = (0, 90, 180, 270),
+        orientations: int | Iterable[int] = ALL_SIDES,
         space_width: float | None = None,
         visitor_operand_before: Visitor | None = None,
         visitor_operand_after: Visitor | None = None,

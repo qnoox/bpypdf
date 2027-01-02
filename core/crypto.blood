@@ -79,12 +79,23 @@ priv fn gmul(a: u8, b: u8) -> u8 {
 @overflow(wrap)
 priv fn rotr32(x: u32, n: u32) -> u32 { if n == 0 { x } else { (x >> n) | (x << (32 - n)) } }
 
-/// An AES key schedule for both directions.
-pub struct Aes {
-    priv enc: Vec<u32>
-    priv dec: Vec<u32>
-    priv rounds: u64
+/// The lookup table for each of the four bytes of a word.
+priv const ENC: [[u32; 256]; 4] = four_tables(AES_ENC)
+priv const DEC: [[u32; 256]; 4] = four_tables(AES_DEC)
+
+priv fn four_tables(t: [u32; 256]) -> [[u32; 256]; 4] {
+    let out: [[u32; 256]; 4] = [[0; 256]; 4]
+    for i in 0..256u64 {
+        out[0][i] = t[i]
+        out[1][i] = rotr32(t[i], 8)
+        out[2][i] = rotr32(t[i], 16)
+        out[3][i] = rotr32(t[i], 24)
+    }
+    out
 }
+
+/// An AES key schedule for one direction.
+pub struct Aes { priv keys: [u32; 60], priv rounds: u64 }
 
 @overflow(wrap)
 priv fn sub_word(w: u32) -> u32 {
@@ -92,96 +103,106 @@ priv fn sub_word(w: u32) -> u32 {
         | AES_BOX[(w >> 8 & 255).to_u64()].to_u32() << 8 | AES_BOX[(w & 255).to_u64()].to_u32()
 }
 
+/// For encryption.
 pub fn Aes.new(key: [u8]) -> Aes requires key.len() == 16 || key.len() == 32 {
     let nk = key.len() / 4
     let rounds = nk + 6
-    let enc: Vec<u32> = Vec.with_capacity(4 * (rounds + 1))
-    for i in 0..nk { enc.push(std.bytes.load_u32_be(key, i * 4)) }
+    let keys: [u32; 60] = [0; 60]
+    for i in 0..nk { keys[i] = std.bytes.load_u32_be(key, i * 4) }
     let rcon: u8 = 1
     for i in nk..(4 * (rounds + 1)) {
-        let t = enc[i - 1]
+        let t = keys[i - 1]
         if i % nk == 0 {
             t = sub_word(rotr32(t, 24)) ^ (rcon.to_u32() << 24)
             rcon = gmul(rcon, 2)
         } else if nk == 8 && i % nk == 4 {
             t = sub_word(t)
         }
-        enc.push(enc[i - nk] ^ t)
+        keys[i] = keys[i - nk] ^ t
     }
-    // The equivalent inverse cipher: reversed round keys, the inner ones through InvMixColumns.
-    let dec: Vec<u32> = Vec.with_capacity(enc.len())
-    for r in 0..=rounds {
+    Aes { keys, rounds }
+}
+
+/// For decryption with the equivalent inverse cipher: reversed round keys, the inner ones through
+/// InvMixColumns.
+pub fn Aes.reverse(key: [u8]) -> Aes requires key.len() == 16 || key.len() == 32 {
+    let a = Aes.new(key)
+    let keys: [u32; 60] = [0; 60]
+    for r in 0..=a.rounds {
         for c in 0..4u64 {
-            let w = enc[(rounds - r) * 4 + c]
-            if r > 0 && r < rounds { w = inv_mix(w) }
-            dec.push(w)
+            let w = a.keys[(a.rounds - r) * 4 + c]
+            keys[r * 4 + c] = if r > 0 && r < a.rounds { inv_mix(w) } else { w }
         }
     }
-    Aes { enc, dec, rounds }
+    Aes { keys, rounds: a.rounds }
 }
 
 priv fn inv_mix(w: u32) -> u32 {
-    AES_DEC[AES_BOX[(w >> 24).to_u64()].to_u64()] ^ rotr32(AES_DEC[AES_BOX[(w >> 16 & 255).to_u64()].to_u64()], 8)
-        ^ rotr32(AES_DEC[AES_BOX[(w >> 8 & 255).to_u64()].to_u64()], 16) ^ rotr32(AES_DEC[AES_BOX[(w & 255).to_u64()].to_u64()], 24)
+    let s = sub_word(w)
+    DEC[0][(s >> 24).to_u64()] ^ DEC[1][(s >> 16 & 255).to_u64()] ^ DEC[2][(s >> 8 & 255).to_u64()] ^ DEC[3][(s & 255).to_u64()]
 }
 
-@inline
-priv fn round_word(t: [u32; 256], a: u32, b: u32, c: u32, d: u32, k: u32) -> u32 {
-    t[(a >> 24).to_u64()] ^ rotr32(t[(b >> 16 & 255).to_u64()], 8) ^ rotr32(t[(c >> 8 & 255).to_u64()], 16)
-        ^ rotr32(t[(d & 255).to_u64()], 24) ^ k
+@inline(always)
+priv fn round_word(t: [[u32; 256]; 4], a: u32, b: u32, c: u32, d: u32, k: u32) -> u32 {
+    t[0][(a >> 24).to_u64()] ^ t[1][(b >> 16 & 255).to_u64()] ^ t[2][(c >> 8 & 255).to_u64()] ^ t[3][(d & 255).to_u64()] ^ k
 }
 
-@inline
+@inline(always)
 @overflow(wrap)
 priv fn last_word(s: [u8; 256], a: u32, b: u32, c: u32, d: u32, k: u32) -> u32 {
     (s[(a >> 24).to_u64()].to_u32() << 24 | s[(b >> 16 & 255).to_u64()].to_u32() << 16
         | s[(c >> 8 & 255).to_u64()].to_u32() << 8 | s[(d & 255).to_u64()].to_u32()) ^ k
 }
 
+@inline(always)
 pub fn Aes.encrypt_block(a: Aes, x: [u32; 4]) -> [u32; 4] {
-    let k = a.enc.view_of()
+    let k = a.keys
     let s0 = x[0] ^ k[0]
     let s1 = x[1] ^ k[1]
     let s2 = x[2] ^ k[2]
     let s3 = x[3] ^ k[3]
-    for r in 1..a.rounds {
-        let i = r * 4
-        let n0 = round_word(AES_ENC, s0, s1, s2, s3, k[i])
-        let n1 = round_word(AES_ENC, s1, s2, s3, s0, k[i + 1])
-        let n2 = round_word(AES_ENC, s2, s3, s0, s1, k[i + 2])
-        let n3 = round_word(AES_ENC, s3, s0, s1, s2, k[i + 3])
+    let end = std.num.min(a.rounds, 14) * 4
+    let i: u64 = 4
+    while i < end {
+        let n0 = round_word(ENC, s0, s1, s2, s3, k[i])
+        let n1 = round_word(ENC, s1, s2, s3, s0, k[i + 1])
+        let n2 = round_word(ENC, s2, s3, s0, s1, k[i + 2])
+        let n3 = round_word(ENC, s3, s0, s1, s2, k[i + 3])
         s0 = n0
         s1 = n1
         s2 = n2
         s3 = n3
+        i += 4
     }
-    let i = a.rounds * 4
-    [last_word(AES_BOX, s0, s1, s2, s3, k[i]), last_word(AES_BOX, s1, s2, s3, s0, k[i + 1]),
-     last_word(AES_BOX, s2, s3, s0, s1, k[i + 2]), last_word(AES_BOX, s3, s0, s1, s2, k[i + 3])]
+    [last_word(AES_BOX, s0, s1, s2, s3, k[end]), last_word(AES_BOX, s1, s2, s3, s0, k[end + 1]),
+     last_word(AES_BOX, s2, s3, s0, s1, k[end + 2]), last_word(AES_BOX, s3, s0, s1, s2, k[end + 3])]
 }
 
+@inline(always)
 pub fn Aes.decrypt_block(a: Aes, x: [u32; 4]) -> [u32; 4] {
-    let k = a.dec.view_of()
+    let k = a.keys
     let s0 = x[0] ^ k[0]
     let s1 = x[1] ^ k[1]
     let s2 = x[2] ^ k[2]
     let s3 = x[3] ^ k[3]
-    for r in 1..a.rounds {
-        let i = r * 4
-        let n0 = round_word(AES_DEC, s0, s3, s2, s1, k[i])
-        let n1 = round_word(AES_DEC, s1, s0, s3, s2, k[i + 1])
-        let n2 = round_word(AES_DEC, s2, s1, s0, s3, k[i + 2])
-        let n3 = round_word(AES_DEC, s3, s2, s1, s0, k[i + 3])
+    let end = std.num.min(a.rounds, 14) * 4
+    let i: u64 = 4
+    while i < end {
+        let n0 = round_word(DEC, s0, s3, s2, s1, k[i])
+        let n1 = round_word(DEC, s1, s0, s3, s2, k[i + 1])
+        let n2 = round_word(DEC, s2, s1, s0, s3, k[i + 2])
+        let n3 = round_word(DEC, s3, s2, s1, s0, k[i + 3])
         s0 = n0
         s1 = n1
         s2 = n2
         s3 = n3
+        i += 4
     }
-    let i = a.rounds * 4
-    [last_word(AES_BACK, s0, s3, s2, s1, k[i]), last_word(AES_BACK, s1, s0, s3, s2, k[i + 1]),
-     last_word(AES_BACK, s2, s1, s0, s3, k[i + 2]), last_word(AES_BACK, s3, s2, s1, s0, k[i + 3])]
+    [last_word(AES_BACK, s0, s3, s2, s1, k[end]), last_word(AES_BACK, s1, s0, s3, s2, k[end + 1]),
+     last_word(AES_BACK, s2, s1, s0, s3, k[end + 2]), last_word(AES_BACK, s3, s2, s1, s0, k[end + 3])]
 }
 
+@inline(always)
 priv fn load_block(d: [u8], at: u64) -> [u32; 4] {
     [std.bytes.load_u32_be(d, at), std.bytes.load_u32_be(d, at + 4),
      std.bytes.load_u32_be(d, at + 8), std.bytes.load_u32_be(d, at + 12)]
@@ -194,7 +215,7 @@ pub fn Aes.cbc_encrypt(a: Aes, iv: [u8], data: [u8], mut out: Vec<u8>) requires 
     for b in 0..(data.len() / 16) {
         let x = load_block(data, b * 16)
         prev = a.encrypt_block([x[0] ^ prev[0], x[1] ^ prev[1], x[2] ^ prev[2], x[3] ^ prev[3]])
-        for w in prev { out.push_u32_be(w) }
+        push_block(mut out, prev)
     }
 }
 
@@ -204,16 +225,28 @@ pub fn Aes.cbc_decrypt(a: Aes, iv: [u8], data: [u8], mut out: Vec<u8>) requires 
     for b in 0..(data.len() / 16) {
         let x = load_block(data, b * 16)
         let y = a.decrypt_block(x)
-        for i in 0..4u64 { out.push_u32_be(y[i] ^ prev[i]) }
+        push_block(mut out, [y[0] ^ prev[0], y[1] ^ prev[1], y[2] ^ prev[2], y[3] ^ prev[3]])
         prev = x
     }
+}
+
+@inline(always)
+priv fn push_block(mut out: Vec<u8>, x: [u32; 4]) {
+    let b: [u8; 16] = [0; 16]
+    for i in 0..4u64 {
+        b[i * 4] = (x[i] >> 24).to_u8()
+        b[i * 4 + 1] = (x[i] >> 16 & 255).to_u8()
+        b[i * 4 + 2] = (x[i] >> 8 & 255).to_u8()
+        b[i * 4 + 3] = (x[i] & 255).to_u8()
+    }
+    out.push_bytes(b)
 }
 
 /// `iv || ciphertext` to plain text. Bad padding is kept as data, since many writers get it wrong.
 priv fn aes_open(key: [u8], data: [u8]) -> Vec<u8> {
     if data.len() < 32 || key.len() != 16 && key.len() != 32 { return [] }
     let out: Vec<u8> = []
-    Aes.new(key).cbc_decrypt(data[..16], data[16..], mut out)
+    Aes.reverse(key).cbc_decrypt(data[..16], data[16..], mut out)
     let n = out.len()
     if n > 0 {
         let pad = out[n - 1].to_u64()
@@ -321,12 +354,12 @@ priv fn aes256_key(h: Handler, pw_in: [u8]) -> Option<(Vec<u8>, Access)> {
     let zero: [u8; 16] = [0; 16]
     if std.crypto.ct_eq(hash_r6(h.r, pw, o[32..40], u), o[..32]) {
         let key: Vec<u8> = []
-        Aes.new(hash_r6(h.r, pw, o[40..48], u)).cbc_decrypt(zero, h.oe.view_of()[..32], mut key)
+        Aes.reverse(hash_r6(h.r, pw, o[40..48], u)).cbc_decrypt(zero, h.oe.view_of()[..32], mut key)
         return .Some((key, .Owner))
     }
     if std.crypto.ct_eq(hash_r6(h.r, pw, u[32..40], []), u[..32]) {
         let key: Vec<u8> = []
-        Aes.new(hash_r6(h.r, pw, u[40..48], [])).cbc_decrypt(zero, h.ue.view_of()[..32], mut key)
+        Aes.reverse(hash_r6(h.r, pw, u[40..48], [])).cbc_decrypt(zero, h.ue.view_of()[..32], mut key)
         return .Some((key, .User))
     }
     .None

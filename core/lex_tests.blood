@@ -24,6 +24,29 @@ test "damaged numbers read as Acrobat reads them" {
     assert parsed("99999999999999999999999") == "999999999999999999"
 }
 
+test "the quick way to read numbers gives what the thorough one does" {
+    let letters: [u8] = b"0159+-. /"
+    // Every text of six of these characters.
+    for code in 0..531441u64 {
+        let s: Vec<u8> = []
+        let c = code
+        for _ in 0..6 { s.push(letters[c % 9]); c = c / 9 }
+        let p: u64 = 0
+        let q: u64 = 0
+        let r: u64 = 0
+        let want = odd_number(s, mut q)
+        let got = read_number(s, mut p)
+        assert p == q && syntax(got) == syntax(want)
+        let v = match want { .Int(i) => i.to_f64(), .Real(x) => x, _ => 0.0 }
+        assert read_f64(s, mut r) == v && r == q
+    }
+    for s in ["123456789012345678", "-12345678.9012345678", "1234567890123456789", "0.000000000000000001", "0.0000000000000000012", "000000000000000000007"] {
+        let p: u64 = 0
+        let q: u64 = 0
+        assert syntax(read_number(s, mut p)) == syntax(odd_number(s, mut q)) && p == q
+    }
+}
+
 test "names are kept in one canonical form" {
     assert parsed("/Name") == "/Name"
     assert parsed("/A#42") == "/AB"

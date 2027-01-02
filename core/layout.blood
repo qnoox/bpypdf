@@ -15,10 +15,11 @@ priv fn is_rtl(ch: u32) -> bool {
 }
 
 /// `space` is the width of a space in thousandths of the font size, or negative to go by the font.
+@inline
 pub fn Glyph.gap(a: Glyph, b: Glyph, space: f64) -> Gap {
     let ux = a.ux.to_f64()
     let uy = a.uy.to_f64()
-    if ux * b.ux.to_f64() + uy * b.uy.to_f64() < 0.9 { return .Line }
+    if (a.ux != b.ux || a.uy != b.uy) && ux * b.ux.to_f64() + uy * b.uy.to_f64() < 0.9 { return .Line }
     let size = std.num.max(a.size, b.size).to_f64()
     let dx = b.x - a.ex
     let dy = b.y - a.ey
@@ -45,24 +46,25 @@ pub fn PageText.gaps(t: PageText, space: f64) -> Vec<Gap> {
     let last: u64 = 0
     let have = false
     let twin: Option<u64> = .None
-    for i in 0..t.glyphs.len() {
-        let g = t.glyphs[i]
+    let all = t.glyphs.view_of()
+    for i in 0..all.len() {
         if !have { have = true; last = i; out.push(.None); continue }
-        let a = t.glyphs[last]
-        let k = a.gap(g, space)
+        let k = all[last].gap(all[i], space)
         if twin is .Some(j) {
-            if j + 1 < i && t.glyphs[j + 1].is_twin(g) { twin = .Some(j + 1); out.push(.Drop); continue }
+            if j + 1 < i && all[j + 1].is_twin(all[i]) { twin = .Some(j + 1); out.push(.Drop); continue }
             twin = .None
-        } else if a.ch == g.ch && a.is_twin(g) {
+        } else if all[last].ch == all[i].ch && all[last].is_twin(all[i]) {
             out.push(.Drop)
             continue
         }
-        if k == Gap.Space && !is_rtl(g.ch) || k == Gap.Line {
+        if k == Gap.Space && !is_rtl(all[i].ch) || k == Gap.Line {
+            let a = all[last]
+            let g = all[i]
             let jump = (g.x - a.ex) * a.ux.to_f64() + (g.y - a.ey) * a.uy.to_f64()
             if jump < 0.0 {
                 let from = if i > 400 { i - 400 } else { 0 }
                 let hit = Option<u64>.None
-                for j in from..i { if t.glyphs[j].is_twin(g) && !is_blank(g.ch) && g.ch != 0 && out[j] != Gap.Drop { hit = .Some(j); break } }
+                for j in from..i { if all[j].is_twin(all[i]) && !is_blank(g.ch) && g.ch != 0 && out[j] != Gap.Drop { hit = .Some(j); break } }
                 if hit.is_some() { twin = hit; out.push(.Drop); continue }
             }
         }
@@ -133,20 +135,20 @@ priv fn PageText.plain(t: PageText, gaps: Vec<Gap>, runs: [Run], mut at: Vec<u64
     let space = false
     let line = false
     for i in 0..t.glyphs.len() {
-        let g = t.glyphs[i]
+        let ch = t.glyphs[i].ch
         match gaps[i] {
             .Drop => continue
             .Line => line = true
             .Space => space = true
             .None => {}
         }
-        if is_blank(g.ch) { space = true; continue }
-        if g.ch == 0 { continue }
+        if is_blank(ch) { space = true; continue }
+        if ch == 0 { continue }
         if out != "" { if line { out.push("\n") } else if space { out.push(" ") } }
         line = false
         space = false
         while next < runs.len() && runs[next].from <= i { at.push(out.len()); next += 1 }
-        t.push_char(mut out, g.ch)
+        t.push_char(mut out, ch)
     }
     while next < runs.len() { at.push(out.len()); next += 1 }
     out

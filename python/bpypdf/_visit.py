@@ -17,6 +17,10 @@ Visitor = Callable[..., None]
 _SIDES = {0: 16, 90: 32, 180: 64, 270: 128}
 _LAYOUT = {"space_vertically": True, "scale_weight": 1.25, "strip_rotated": False, "font_height_weight": 1.0}
 
+ALL_SIDES = (0, 90, 180, 270)
+# What `TextRequest` makes of a call without options, which is nearly every call.
+PLAIN_TEXT = (0xF0, floats((-1.0, 1.25, 1.0)))
+
 
 class TextRequest:
     """What one call of `extract_text()` asks for, in the engine's terms."""

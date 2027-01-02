@@ -401,12 +401,6 @@ priv fn Doc.run(d: Doc, mut t: Reader, mut cache: FontCache, src: [u8], res: Dic
     t.stack.truncate(floor)
 }
 
-/// Reads a number as f64. Always moves forward.
-@inline
-priv fn read_f64(src: [u8], mut p: u64) -> f64 {
-    match read_number(src, mut p) { .Int(i) => i.to_f64(), .Real(r) => r, _ => 0.0 }
-}
-
 priv fn read_parts(src: [u8], mut p: u64, mut text: Vec<u8>, mut parts: Vec<Part>) {
     let n = src.len()
     while p < n {
