@@ -135,13 +135,14 @@ jobs:
           export PATH="$PWD/build/setup:$PATH"
           # Only the package is tested. The sources would hide a file that it lacks.
           rm -rf python/bpypdf
-          for python in 3.10 3.14; do
-            export VIRTUAL_ENV="$PWD/build/$python"
-            uv venv --quiet --python "$python" "build/$python"
-            uv pip install --quiet --only-binary :all: --require-hashes -r tools/lock/test.txt
-            uv pip install --no-deps --no-index --find-links dist "bpypdf==$VERSION"
-            uv run --no-project --active python tools/get_corpus.py
-            uv run --no-project --active python -m pytest -q -n auto --dist loadgroup -o pythonpath=tests
+          for version in 3.10 3.14; do
+            uv venv --quiet --python "$version" "build/$version"
+            python="build/$version/bin/python"
+            [ -e "$python" ] || python="build/$version/Scripts/python.exe"
+            uv pip install --quiet --python "$python" --only-binary :all: --require-hashes -r tools/lock/test.txt
+            uv pip install --python "$python" --no-deps --no-index --find-links dist "bpypdf==$VERSION"
+            "$python" tools/get_corpus.py
+            "$python" -m pytest -q -n auto --dist loadgroup -o pythonpath=tests
           done
 
   pypi:

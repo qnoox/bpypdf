@@ -35,10 +35,15 @@ get() {
   echo "$2  $folder/${1##*/}" | $check > /dev/null || { echo "setup.sh: $1 is not what was expected" >&2; exit 1; }
 }
 
+# unzip FILE FOLDER, both inside the folder. Git for Windows has no program for it.
+unzip() {
+  (cd "$folder" && pwsh -NoProfile -Command "\$ErrorActionPreference = 'Stop'; Expand-Archive -Force '$1' '$2'")
+}
+
 file="uv-${uv% *}"
 get "https://github.com/astral-sh/uv/releases/download/0.11.32/$file" "${uv#* }"
 case "$file" in
-  *.zip) unzip -q -o "$folder/$file" -d "$folder" ;;
+  *.zip) unzip "$file" . ;;
   *) tar -xzf "$folder/$file" -C "$folder" --strip-components 1 ;;
 esac
 "$folder/uv" --version
@@ -46,17 +51,13 @@ esac
 [ "${2:-}" = blood ] || exit 0
 [ -n "$blood" ] || { echo "setup.sh: Blood does not run on this system" >&2; exit 1; }
 file="blood-0.0.30-${blood% *}"
-source=https://raw.githubusercontent.com/anomalyco/blood/v0.0.30/tools/install
 get "https://github.com/anomalyco/blood/releases/download/v0.0.30/$file" "${blood#* }"
-echo "${blood#* }  $file" > "$folder/SHA256SUMS.txt"
 case "$file" in
-  *.zip)
-    get "$source/install.ps1" 65312de2da87419dd4a60c38e50d41441c3e292e21a97235ced05e5b0eee9c50
-    here=$(cygpath -m "$(cd "$folder" && pwd)")
-    pwsh -NoProfile -File "$here/install.ps1" -ArchivePath "$here/$file" -ChecksumsPath "$here/SHA256SUMS.txt" \
-      -InstallRoot "$here/blood" -NoPathUpdate ;;
+  *.zip) unzip "$file" blood ;;
   *)
-    get "$source/install.sh" aa370ee4ec5204e7c76273840e27af55ca55a72f8171f29de323aae0ad6a2a6e
+    echo "${blood#* }  $file" > "$folder/SHA256SUMS.txt"
+    get https://raw.githubusercontent.com/anomalyco/blood/v0.0.30/tools/install/install.sh \
+      aa370ee4ec5204e7c76273840e27af55ca55a72f8171f29de323aae0ad6a2a6e
     sh "$folder/install.sh" --version 0.0.30 --archive "$folder/$file" --checksums "$folder/SHA256SUMS.txt" --root "$folder/blood" ;;
 esac
 "$folder/blood/bin/blood" --version

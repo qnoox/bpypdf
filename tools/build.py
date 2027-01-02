@@ -53,12 +53,12 @@ def build(portable: bool = False) -> Path:
     # Built in a folder of its own, because Windows linkers leave more files there. Then it is moved over
     # the old one, so a running process keeps its open library.
     folder = ROOT / "build" / f"library-{os.getpid()}"
-    folder.mkdir(parents=True, exist_ok=True)
     temporary = folder / out.name
     env = dict(os.environ, **({"BLOOD_CPU": "generic"} if portable else {}))
     # Gets what package.lock names, and checks its digest. It does nothing when that is already here.
     if subprocess.run([blood, "pkg", "fetch"], cwd=ROOT, stdout=subprocess.DEVNULL, check=False).returncode:
         raise SystemExit("Blood could not get the packages in package.lock")
+    folder.mkdir(parents=True, exist_ok=True)
     command = [blood, "build", "bpypdf.cabi", "--emit", "cdylib", "-o", str(temporary)]
     if "BPYPDF_TARGET" in os.environ:
         command += ["--target", TARGET]
